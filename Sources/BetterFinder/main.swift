@@ -8,7 +8,7 @@ private enum Theme {
     static let sidebar = NSColor(hex: 0xF7F8FA)
     static let text = NSColor(hex: 0x202A39)
     static let secondary = NSColor(hex: 0x627084)
-    static let selection = NSColor(hex: 0xE3EDFF)
+    static let selection = NSColor(hex: 0xF4ECE1)
     static let accent = NSColor(hex: 0x275ECB)
 }
 
@@ -82,13 +82,42 @@ private final class FolderNode {
     }
 }
 
+private final class VerticallyCenteredTextFieldCell: NSTextFieldCell {
+    override func titleRect(forBounds rect: NSRect) -> NSRect {
+        var r = super.titleRect(forBounds: rect)
+        let textHeight = cellSize(forBounds: rect).height
+        r.origin.y = rect.origin.y + ((rect.height - textHeight) / 2).rounded()
+        r.origin.x = rect.origin.x + 8
+        r.size.width = max(0, rect.width - 16)
+        r.size.height = textHeight
+        return r
+    }
+    override func drawingRect(forBounds rect: NSRect) -> NSRect {
+        titleRect(forBounds: rect)
+    }
+    override func edit(withFrame rect: NSRect, in controlView: NSView, editor: NSText, delegate: Any?, event: NSEvent?) {
+        super.edit(withFrame: titleRect(forBounds: rect), in: controlView, editor: editor, delegate: delegate, event: event)
+    }
+    override func select(withFrame rect: NSRect, in controlView: NSView, editor: NSText, delegate: Any?, start: Int, length: Int) {
+        super.select(withFrame: titleRect(forBounds: rect), in: controlView, editor: editor, delegate: delegate, start: start, length: length)
+    }
+}
+
 @MainActor
 private final class ExplorerController: NSViewController, NSTableViewDataSource, NSTableViewDelegate,
     NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate, NSMenuItemValidation, NSMenuDelegate,
     @preconcurrency QLPreviewPanelDataSource, @preconcurrency QLPreviewPanelDelegate {
     private let table = FileTable()
     private let tree = FolderOutline()
-    private let pathField = NSTextField()
+    private let pathField: NSTextField = {
+        let field = NSTextField()
+        let cell = VerticallyCenteredTextFieldCell(textCell: "")
+        cell.isEditable = true
+        cell.isSelectable = true
+        cell.isScrollable = true
+        field.cell = cell
+        return field
+    }()
     private let filterField = NSSearchField()
     private let titleField = label("", size: 22, bold: true)
     private let subtitle = label("", size: 12, secondary: true)
