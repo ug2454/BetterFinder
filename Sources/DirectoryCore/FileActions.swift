@@ -3,13 +3,14 @@ import Darwin
 
 public enum FileActions {
     public enum ActionError: LocalizedError {
-        case invalidName, copyIntoSelf, collision(String), moveIntoSelf
+        case invalidName, copyIntoSelf, collision(String), moveIntoSelf, compressionFailed(String)
         public var errorDescription: String? {
             switch self {
             case .invalidName: return "Enter a name without slashes, colons, or control characters."
             case .copyIntoSelf: return "A folder cannot be copied into itself or one of its subfolders."
             case .collision(let name): return "An item named ‘\(name)’ already exists. Nothing was replaced."
             case .moveIntoSelf: return "A folder cannot be moved into itself or one of its subfolders."
+            case .compressionFailed(let message): return "Could not create zip archive: \(message)"
             }
         }
     }
@@ -118,5 +119,100 @@ public enum FileActions {
             return
         }
         throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+
+    @discardableResult public static func zip(_ source: URL, into parent: URL? = nil) throws -> URL {
+        let original = source.resolvingSymlinksInPath().standardizedFileURL
+        guard FileManager.default.fileExists(atPath: original.path) else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let targetParent = (parent ?? source.deletingLastPathComponent()).resolvingSymlinksInPath().standardizedFileURL
+        let isDirectory = (try? original.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        let stem = source.lastPathComponent
+        var name = "\(stem).zip"
+        var index = 2
+        let destinationURL: URL
+        while true {
+            do {
+                destinationURL = try destination(targetParent, name: name)
+                break
+            } catch ActionError.collision {
+                name = "\(stem) \(index).zip"
+                index += 1
+            }
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        var arguments = ["-c", "-k", "--sequesterRsrc"]
+        if isDirectory {
+            arguments.append("--keepParent")
+        }
+        arguments.append(original.path)
+        arguments.append(destinationURL.path)
+        process.arguments = arguments
+
+        let pipe = Pipe()
+        process.standardError = pipe
+        try process.run()
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0 else {
+            let errorData = pipe.fileHandleForReading.readDataToEndOfFile()
+            let errorMsg = String(data: errorData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Process exited with code \(process.terminationStatus)"
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw ActionError.compressionFailed(errorMsg)
+        }
+
+        return destinationURL
+    }
+
+    @discardableResult public static func zip(_ sources: [URL], into parent: URL, archiveName: String = "Archive") throws -> URL {
+        guard !sources.isEmpty else { throw CocoaError(.fileNoSuchFile) }
+        if sources.count == 1 {
+            return try zip(sources[0], into: parent)
+        }
+
+        let targetParent = parent.resolvingSymlinksInPath().standardizedFileURL
+        var name = "\(archiveName).zip"
+        var index = 2
+        let destinationURL: URL
+        while true {
+            do {
+                destinationURL = try destination(targetParent, name: name)
+                break
+            } catch ActionError.collision {
+                name = "\(archiveName) \(index).zip"
+                index += 1
+            }
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        process.currentDirectoryURL = targetParent
+        var arguments = ["-q", "-r", "-y", destinationURL.path]
+        for source in sources {
+            let sourceParent = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+            if sourceParent.path == targetParent.path {
+                arguments.append(source.lastPathComponent)
+            } else {
+                arguments.append(source.path)
+            }
+        }
+        process.arguments = arguments
+
+        let pipe = Pipe()
+        process.standardError = pipe
+        try process.run()
+        process.waitUntilExit()
+
+        guard process.terminationStatus == 0 else {
+            let errorData = pipe.fileHandleForReading.readDataToEndOfFile()
+            let errorMsg = String(data: errorData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "Process exited with code \(process.terminationStatus)"
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw ActionError.compressionFailed(errorMsg)
+        }
+
+        return destinationURL
     }
 }

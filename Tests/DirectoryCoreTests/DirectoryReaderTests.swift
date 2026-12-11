@@ -16,9 +16,10 @@ final class DirectoryReaderTests: XCTestCase {
         XCTAssertFalse(result.contains { $0.name == ".hidden" })
         XCTAssertEqual(try DirectoryReader.read(root, showHidden: true).count, 5)
         let sorted = DirectoryReader.sorted(result, by: .name, ascending: true)
-        XCTAssertEqual(sorted.first?.name, "Folder")
+        XCTAssertEqual(sorted.last?.name, "Folder")
+        XCTAssertEqual(sorted.first?.name, "file2.txt")
         XCTAssertLessThan(sorted.firstIndex { $0.name == "file2.txt" }!, sorted.firstIndex { $0.name == "file10.txt" }!)
-        XCTAssertEqual(DirectoryReader.sorted(result, by: .name, ascending: false).first?.name, "Folder")
+        XCTAssertEqual(DirectoryReader.sorted(result, by: .name, ascending: false).last?.name, "Folder")
         XCTAssertEqual(result.first { $0.name == "file2.txt" }?.size, 7)
     }
 

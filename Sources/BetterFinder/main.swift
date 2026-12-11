@@ -2,6 +2,8 @@ import AppKit
 import Quartz
 import Carbon
 import DirectoryCore
+import Speech
+import AVFoundation
 
 private enum Theme {
     static let chrome = NSColor(hex: 0xF1F3F6)
@@ -31,6 +33,42 @@ private func label(_ text: String, size: CGFloat = 13, bold: Bool = false, secon
 private final class Surface: NSView {
     init(_ color: NSColor) { super.init(frame: .zero); wantsLayer = true; layer?.backgroundColor = color.cgColor }
     required init?(coder: NSCoder) { fatalError() }
+}
+
+private final class GazeMarker: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private final class EyeCalibrationView: NSView {
+    var target = CGPoint(x: 0.5, y: 0.5) { didSet { needsDisplay = true } }
+    var step = 1 { didSet { needsDisplay = true } }
+    var message = "Press Escape to cancel" { didSet { needsDisplay = true } }
+    let total = 9
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.white.withAlphaComponent(0.96).setFill()
+        NSBezierPath(rect: bounds).fill()
+        let center = CGPoint(x: bounds.width * target.x, y: bounds.height * target.y)
+        NSColor.systemTeal.setStroke()
+        let ring = NSBezierPath(ovalIn: CGRect(x: center.x - 18, y: center.y - 18, width: 36, height: 36))
+        ring.lineWidth = 3
+        ring.stroke()
+        let text = "Look at the circle and press Space  ·  \(step)/\(total)" as NSString
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 17, weight: .medium),
+            .foregroundColor: Theme.text
+        ]
+        let size = text.size(withAttributes: attributes)
+        text.draw(at: CGPoint(x: (bounds.width - size.width) / 2, y: bounds.height - 60), withAttributes: attributes)
+        let detail = message as NSString
+        let detailSize = detail.size(withAttributes: attributes)
+        detail.draw(at: CGPoint(x: (bounds.width - detailSize.width) / 2, y: bounds.height - 90), withAttributes: attributes)
+    }
 }
 
 private final class SelectionRow: NSTableRowView {
@@ -103,6 +141,321 @@ private final class VerticallyCenteredTextFieldCell: NSTextFieldCell {
     }
 }
 
+extension Notification.Name {
+    static let voiceListeningStateChanged = Notification.Name("VoiceCommandListeningStateChanged")
+    static let voiceFeedback = Notification.Name("VoiceCommandFeedback")
+    static let voiceLiveTranscript = Notification.Name("VoiceCommandLiveTranscript")
+}
+
+enum VoiceCommandResult {
+    case handledAndCycle
+    case handledKeepListening
+    case notHandled
+}
+
+@MainActor
+final class VoiceCommandManager: NSObject {
+    static let shared = VoiceCommandManager()
+
+    private let speechRecognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private let audioEngine = AVAudioEngine()
+    private var isTapInstalled = false
+    private var isStarting = false
+    private var restartWorkItem: DispatchWorkItem?
+    private var silenceTimer: Timer?
+    private var pendingVoiceCommandTask: Task<Void, Never>?
+    private var currentTaskId: UUID?
+
+    private(set) var isListening = false
+    var onListeningStateChanged: (@MainActor (Bool) -> Void)?
+    var onCommandRecognized: (@MainActor (String) -> Void)?
+
+    func toggle(window: NSWindow? = nil) {
+        if isListening {
+            stop()
+        } else {
+            requestPermissionAndStart(window: window)
+        }
+    }
+
+    func requestPermissionAndStart(window: NSWindow? = nil) {
+        let speechStatus = SFSpeechRecognizer.authorizationStatus()
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+
+        if speechStatus == .denied || speechStatus == .restricted {
+            showPermissionAlert(
+                title: "Speech Recognition Permission Needed",
+                message: "Please allow Speech Recognition for BetterFinder in System Settings → Privacy & Security → Speech Recognition to enable voice navigation.",
+                window: window
+            )
+            return
+        }
+
+        if micStatus == .denied || micStatus == .restricted {
+            showPermissionAlert(
+                title: "Microphone Permission Needed",
+                message: "Please allow Microphone access for BetterFinder in System Settings → Privacy & Security → Microphone to enable voice navigation.",
+                window: window
+            )
+            return
+        }
+
+        if speechStatus == .notDetermined {
+            SFSpeechRecognizer.requestAuthorization { [weak self] status in
+                Task { @MainActor in
+                    if status == .authorized {
+                        self?.requestMicAndStart(window: window)
+                    } else {
+                        self?.notifyFeedback("Speech recognition permission was not granted.")
+                    }
+                }
+            }
+            return
+        }
+
+        requestMicAndStart(window: window)
+    }
+
+    private func requestMicAndStart(window: NSWindow?) {
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        if micStatus == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                Task { @MainActor in
+                    if granted {
+                        self?.start()
+                    } else {
+                        self?.notifyFeedback("Microphone permission was not granted.")
+                    }
+                }
+            }
+            return
+        }
+        start()
+    }
+
+    private func showPermissionAlert(title: String, message: String, window: NSWindow?) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.addButton(withTitle: "Open Settings")
+        alert.addButton(withTitle: "Cancel")
+        let handler: (NSApplication.ModalResponse) -> Void = { response in
+            if response == .alertFirstButtonReturn {
+                let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy")!
+                NSWorkspace.shared.open(url)
+            }
+        }
+        if let window {
+            alert.beginSheetModal(for: window, completionHandler: handler)
+        } else {
+            let res = alert.runModal()
+            handler(res)
+        }
+    }
+
+    func start() {
+        guard !isListening, !isStarting else { return }
+        isStarting = true
+
+        do {
+            try startAudioEngineIfNeeded()
+            isListening = true
+            isStarting = false
+            cycleRecognitionTask()
+            onListeningStateChanged?(true)
+            NotificationCenter.default.post(name: .voiceListeningStateChanged, object: true)
+            notifyFeedback("Listening… Speak into your microphone (e.g. \"open my projects\")")
+        } catch {
+            isStarting = false
+            stop()
+            notifyFeedback("Microphone error: \(error.localizedDescription)")
+        }
+    }
+
+    func stop() {
+        pendingVoiceCommandTask?.cancel()
+        pendingVoiceCommandTask = nil
+        silenceTimer?.invalidate()
+        silenceTimer = nil
+        guard isListening || isStarting else { return }
+        isListening = false
+        isStarting = false
+        stopAudioEngine()
+        onListeningStateChanged?(false)
+        NotificationCenter.default.post(name: .voiceListeningStateChanged, object: false)
+        notifyFeedback("Voice navigation paused")
+    }
+
+    private func startAudioEngineIfNeeded() throws {
+        if !isTapInstalled {
+            let inputNode = audioEngine.inputNode
+            let recordingFormat = inputNode.outputFormat(forBus: 0)
+            guard recordingFormat.sampleRate > 0 else {
+                throw NSError(domain: "VoiceCommandManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "Microphone hardware unavailable"])
+            }
+            inputNode.removeTap(onBus: 0)
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] buffer, _ in
+                self?.recognitionRequest?.append(buffer)
+            }
+            isTapInstalled = true
+        }
+        if !audioEngine.isRunning {
+            audioEngine.prepare()
+            try audioEngine.start()
+        }
+    }
+
+    private func stopAudioEngine() {
+        currentTaskId = nil
+        if audioEngine.isRunning {
+            audioEngine.stop()
+        }
+        if isTapInstalled {
+            audioEngine.inputNode.removeTap(onBus: 0)
+            isTapInstalled = false
+        }
+        recognitionRequest?.endAudio()
+        recognitionRequest = nil
+        recognitionTask?.cancel()
+        recognitionTask = nil
+    }
+
+    func cycleRecognitionTask() {
+        let oldRequest = recognitionRequest
+        let oldTask = recognitionTask
+        recognitionRequest = nil
+        recognitionTask = nil
+        oldRequest?.endAudio()
+        oldTask?.cancel()
+
+        guard isListening || isStarting else {
+            currentTaskId = nil
+            return
+        }
+
+        let newTaskId = UUID()
+        self.currentTaskId = newTaskId
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.contextualStrings = [
+            "Downloads", "Documents", "Desktop", "Pictures", "Home",
+            "MyProjects", "Projects", "BetterFinder", "Better Finder",
+            "open downloads", "open documents", "open desktop", "open pictures",
+            "open home", "open my projects", "open projects", "open better finder", "open finder",
+            "go back", "go forward", "go up", "refresh", "reload",
+            "filter", "search", "find", "clear filter", "show all",
+            "select all", "select all files", "select all items", "select everything", "deselect", "deselect all", "preview", "quick look", "close preview",
+            "select this", "select this file", "select this item",
+            "new folder", "create folder", "make folder",
+            "name it", "call it", "set name", "rename", "rename to",
+            "confirm", "create", "cancel", "save",
+            "move to trash", "trash", "delete", "duplicate",
+            "compress", "zip", "compress folder", "zip folder", "compress file", "zip file",
+            "hidden files", "sort by name", "sort by date", "sort by size",
+            "new tab", "next tab", "previous tab", "close tab",
+            "help", "show commands", "voice commands", "command list", "what can i say"
+        ]
+        self.recognitionRequest = request
+
+        self.recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor in
+                guard let self = self, self.currentTaskId == newTaskId else { return }
+                if let result = result {
+                    self.handleTranscript(result.bestTranscription.formattedString)
+                }
+                if error != nil && self.isListening {
+                    let nsError = error as NSError?
+                    // Ignore deliberate cancellation (code 216)
+                    if nsError?.code != 216 {
+                        self.cycleRecognitionTask()
+                    }
+                }
+            }
+        }
+    }
+
+    private var standardFolders: [(triggers: [String], url: URL, displayName: String)] {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        return [
+            (["downloads", "download"], home.appendingPathComponent("Downloads"), "Downloads"),
+            (["documents", "document", "docs"], home.appendingPathComponent("Documents"), "Documents"),
+            (["desktop"], home.appendingPathComponent("Desktop"), "Desktop"),
+            (["pictures", "picture", "photos", "photo"], home.appendingPathComponent("Pictures"), "Pictures"),
+            (["home"], home, "Home"),
+            (["my projects", "projects", "project", "my project"], home.appendingPathComponent("MyProjects"), "MyProjects"),
+            (["better finder", "betterfinder", "better find", "finder"], home.appendingPathComponent("MyProjects/BetterFinder"), "BetterFinder")
+        ]
+    }
+
+    private func normalizeSpeechHomophones(_ text: String) -> String {
+        var result = text
+        let ordinalHomophones = [
+            (#"\b(first|top|last|bottom)\s+(?:to|too)\b"#, "$1 two"),
+            (#"\b(first|top|last|bottom)\s+(?:for|fore)\b"#, "$1 four"),
+            (#"\b(first|top|last|bottom)\s+ate\b"#, "$1 eight"),
+            (#"\b(select|choose|delete|copy|remove)\s+(?:to|too)\s+(files?|items?|folders?)\b"#, "$1 two $2"),
+            (#"\b(select|choose|delete|copy|remove)\s+(?:for|fore)\s+(files?|items?|folders?)\b"#, "$1 four $2"),
+            (#"\b(select|choose|delete|copy|remove)\s+ate\s+(files?|items?|folders?)\b"#, "$1 eight $2")
+        ]
+        for (pattern, template) in ordinalHomophones {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) {
+                result = regex.stringByReplacingMatches(in: result, range: NSRange(result.startIndex..., in: result), withTemplate: template)
+            }
+        }
+        return result
+    }
+
+    private func handleTranscript(_ text: String) {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        let trimmed = normalizeSpeechHomophones(raw)
+
+        NotificationCenter.default.post(name: .voiceLiveTranscript, object: trimmed)
+
+        // Reset silence timer: clear unmatched speech after 3.0s of silence
+        silenceTimer?.invalidate()
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self = self, self.isListening else { return }
+                self.notifyFeedback("Listening… Speak into your microphone (e.g. \"open my projects\")")
+                self.cycleRecognitionTask()
+            }
+        }
+
+        guard let appDelegate = NSApp.delegate as? AppDelegate,
+              let activeWindow = appDelegate.activeWindow,
+              let explorer = activeWindow.contentViewController as? ExplorerController else {
+            return
+        }
+
+        // Debounce speech input by 350ms so the full phrase is captured before command handling.
+        pendingVoiceCommandTask?.cancel()
+        pendingVoiceCommandTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled, let self = self else { return }
+
+            let result = explorer.handleVoiceCommand(trimmed, originalText: trimmed)
+            switch result {
+            case .handledAndCycle:
+                self.silenceTimer?.invalidate()
+                self.onCommandRecognized?(trimmed)
+                self.cycleRecognitionTask()
+            case .handledKeepListening:
+                self.onCommandRecognized?(trimmed)
+            case .notHandled:
+                explorer.showVoiceFeedback("Unrecognized: \"\(trimmed)\"")
+            }
+        }
+    }
+
+    private func notifyFeedback(_ message: String) {
+        NotificationCenter.default.post(name: .voiceFeedback, object: message)
+    }
+}
+
 @MainActor
 private final class ExplorerController: NSViewController, NSTableViewDataSource, NSTableViewDelegate,
     NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchFieldDelegate, NSMenuItemValidation, NSMenuDelegate,
@@ -136,7 +489,40 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
     private var sharingPicker: NSSharingServicePicker?
     private var backButton: NSButton!
     private var forwardButton: NSButton!
+    private var micButton: NSButton!
+    private var eyeButton: NSButton!
+    private let eyeTracker = EyeTrackingManager()
+    private var eyeTrackingActive = false
+    private var eyeCalibration: EyeCalibrationModel?
+    private var eyeCalibrationView: EyeCalibrationView?
+    private var eyeCalibrationIndex = 0
+    private var eyeCalibrationSamples: [(features: [Double], target: CGPoint)] = []
+    private let eyeCalibrationTargets: [CGPoint] = [
+        CGPoint(x: 0.5, y: 0.5),
+        CGPoint(x: 0.15, y: 0.8), CGPoint(x: 0.5, y: 0.8), CGPoint(x: 0.85, y: 0.8),
+        CGPoint(x: 0.15, y: 0.5), CGPoint(x: 0.85, y: 0.5),
+        CGPoint(x: 0.15, y: 0.2), CGPoint(x: 0.5, y: 0.2), CGPoint(x: 0.85, y: 0.2)
+    ]
+    private var eyeKeyMonitor: Any?
+    private var eyeStartID = UUID()
+    private var recentEyeFeatures: [(time: TimeInterval, values: [Double])] = []
+    private var gazePoint: CGPoint?
+    private let gazeMarker: GazeMarker = {
+        let marker = GazeMarker(frame: CGRect(x: 0, y: 0, width: 20, height: 20))
+        marker.wantsLayer = true
+        marker.layer?.cornerRadius = 10
+        marker.layer?.borderWidth = 3
+        marker.layer?.borderColor = NSColor.systemTeal.cgColor
+        marker.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.6).cgColor
+        marker.isHidden = true
+        return marker
+    }()
     private var inspectorWidth: NSLayoutConstraint!
+    private var secondaryWidth: NSLayoutConstraint!
+    private var equalPaneWidths: NSLayoutConstraint!
+    private var secondaryHost: NSView!
+    private var secondaryPane: ExplorerController?
+    private let isSecondaryPane: Bool
     private var entries: [FileEntry] = []
     private var visibleEntries: [FileEntry] = []
     private var currentURL: URL?
@@ -148,8 +534,8 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
     private var unavailableFolderSizes: Set<URL> = []
     private var generation = UUID()
     private var showHidden = false
-    private var sort: FileSort = .name
-    private var ascending = true
+    private var sort: FileSort = .modified
+    private var ascending = false
     private let home = FileManager.default.homeDirectoryForCurrentUser
     private var roots: [FolderNode] = []
     private var operationInProgress = false
@@ -160,16 +546,30 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
     var onLocationChange: (() -> Void)?
     var onMovedFiles: (([URL]) -> Void)?
     var sessionURL: URL { currentURL ?? initialURL }
-    var hasPendingFileOperation: Bool { operationInProgress }
+    var hasPendingFileOperation: Bool { operationInProgress || secondaryPane?.operationInProgress == true }
     private lazy var trashSound = NSSound(contentsOfFile: "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/finder/move to trash.aif", byReference: true)
+    private var activeNameAlert: (alert: NSAlert, input: NSTextField, completion: (String) -> Void)?
+    private var activeConfirmAlert: (alert: NSAlert, onConfirm: () -> Void, onCancel: () -> Void)?
+    private var pendingNewFolderWorkItem: DispatchWorkItem?
+    private var pendingDeselectWorkItem: DispatchWorkItem?
+    var visibleFileNames: [String] { visibleEntries.map(\.name) }
+    var isModalActive: Bool { activeNameAlert != nil || activeConfirmAlert != nil }
 
-    init(initialURL: URL) {
+    init(initialURL: URL, isSecondaryPane: Bool = false) {
         self.initialURL = initialURL
+        self.isSecondaryPane = isSecondaryPane
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    deinit { folderSizeTask?.cancel() }
+    deinit {
+        eyeTracker.stop()
+        if let eyeKeyMonitor { NSEvent.removeMonitor(eyeKeyMonitor) }
+        folderSizeTask?.cancel()
+        pendingNewFolderWorkItem?.cancel()
+        pendingDeselectWorkItem?.cancel()
+        NotificationCenter.default.removeObserver(self)
+    }
 
     override func loadView() {
         view = Surface(.white)
@@ -182,6 +582,10 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
                  FolderNode("FOLDERS", children: [FolderNode(home.lastPathComponent, url: home)]),
                  FolderNode("LOCATIONS", children: volumes)]
         buildLayout()
+        NotificationCenter.default.addObserver(self, selector: #selector(voiceListeningStateChanged(_:)), name: .voiceListeningStateChanged, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(voiceFeedbackReceived(_:)), name: .voiceFeedback, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(voiceLiveTranscriptReceived(_:)), name: .voiceLiveTranscript, object: nil)
+        updateMicButton()
         navigate(initialURL)
     }
 
@@ -196,36 +600,53 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
 
     private func buildLayout() {
         let toolbar = Surface(Theme.chrome), sidebar = Surface(Theme.sidebar), content = Surface(.white), footer = Surface(Theme.chrome)
-        [toolbar, sidebar, content, inspector, footer].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; view.addSubview($0) }
-        inspectorWidth = inspector.widthAnchor.constraint(equalToConstant: 280)
+        let secondaryHost = Surface(.white)
+        self.secondaryHost = secondaryHost
+        [toolbar, sidebar, content, secondaryHost, inspector, footer].forEach { $0.translatesAutoresizingMaskIntoConstraints = false; view.addSubview($0) }
+        inspectorWidth = inspector.widthAnchor.constraint(equalToConstant: isSecondaryPane ? 0 : 280)
+        secondaryWidth = secondaryHost.widthAnchor.constraint(equalToConstant: 0)
+        equalPaneWidths = content.widthAnchor.constraint(equalTo: secondaryHost.widthAnchor)
+        secondaryWidth.isActive = true
         NSLayoutConstraint.activate([
             toolbar.topAnchor.constraint(equalTo: view.topAnchor), toolbar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             toolbar.trailingAnchor.constraint(equalTo: view.trailingAnchor), toolbar.heightAnchor.constraint(equalToConstant: 64),
             footer.bottomAnchor.constraint(equalTo: view.bottomAnchor), footer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             footer.trailingAnchor.constraint(equalTo: view.trailingAnchor), footer.heightAnchor.constraint(equalToConstant: 32),
             sidebar.topAnchor.constraint(equalTo: toolbar.bottomAnchor), sidebar.bottomAnchor.constraint(equalTo: footer.topAnchor),
-            sidebar.leadingAnchor.constraint(equalTo: view.leadingAnchor), sidebar.widthAnchor.constraint(equalToConstant: 224),
+            sidebar.leadingAnchor.constraint(equalTo: view.leadingAnchor), sidebar.widthAnchor.constraint(equalToConstant: isSecondaryPane ? 0 : 224),
             inspector.topAnchor.constraint(equalTo: toolbar.bottomAnchor), inspector.bottomAnchor.constraint(equalTo: footer.topAnchor),
             inspector.trailingAnchor.constraint(equalTo: view.trailingAnchor), inspectorWidth,
-            content.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor), content.trailingAnchor.constraint(equalTo: inspector.leadingAnchor),
+            content.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor), content.trailingAnchor.constraint(equalTo: secondaryHost.leadingAnchor),
+            secondaryHost.trailingAnchor.constraint(equalTo: inspector.leadingAnchor),
+            secondaryHost.topAnchor.constraint(equalTo: toolbar.bottomAnchor), secondaryHost.bottomAnchor.constraint(equalTo: footer.topAnchor),
             content.topAnchor.constraint(equalTo: toolbar.bottomAnchor), content.bottomAnchor.constraint(equalTo: footer.topAnchor)
         ])
         backButton = button("chevron.left", help: "Back (⌘[)", action: #selector(goBack))
         forwardButton = button("chevron.right", help: "Forward (⌘])", action: #selector(goForward))
+        micButton = button("mic.fill", help: "Voice Commands (Say 'open my projects')", action: #selector(toggleVoiceCommands))
+        eyeButton = button("eye", help: "Eye tracking", action: #selector(toggleEyeTracking))
         pathField.font = .systemFont(ofSize: 13); pathField.isBezeled = false; pathField.drawsBackground = true
         pathField.backgroundColor = NSColor(hex: 0xE9EDF2); pathField.focusRingType = .exterior
         pathField.target = self; pathField.action = #selector(submitPath); pathField.setAccessibilityLabel("Folder path")
         filterField.placeholderString = "Filter this folder"; filterField.delegate = self
         filterField.setAccessibilityLabel("Filter filenames in the current folder")
-        let nav = NSStackView(views: [backButton, forwardButton,
-            button("arrow.up", help: "Parent folder (⌘↑)", action: #selector(goUp)), pathField, filterField,
-            button("arrow.clockwise", help: "Refresh (⌘R)", action: #selector(refresh)),
-            button("folder", help: "Choose folder", action: #selector(chooseFolder))])
-        nav.spacing = 14; nav.translatesAutoresizingMaskIntoConstraints = false; toolbar.addSubview(nav)
+        let navItems: [NSView] = isSecondaryPane
+            ? [backButton, forwardButton, button("arrow.up", help: "Parent folder (⌘↑)", action: #selector(goUp)),
+               pathField, button("folder", help: "Choose folder", action: #selector(chooseFolder))]
+            : [backButton, forwardButton, button("arrow.up", help: "Parent folder (⌘↑)", action: #selector(goUp)),
+               pathField, filterField, button("arrow.clockwise", help: "Refresh (⌘R)", action: #selector(refresh)),
+               button("folder", help: "Choose folder", action: #selector(chooseFolder)),
+               button("rectangle.split.2x1", help: "Show or hide second pane", action: #selector(toggleSplitView)),
+               micButton, eyeButton,
+               button("questionmark.circle", help: "Voice Commands Reference (⌘/)", action: #selector(showVoiceCommandsReference))]
+        let nav = NSStackView(views: navItems)
+        nav.spacing = isSecondaryPane ? 6 : 14; nav.translatesAutoresizingMaskIntoConstraints = false; toolbar.addSubview(nav)
         NSLayoutConstraint.activate([nav.leadingAnchor.constraint(equalTo: toolbar.leadingAnchor, constant: 18),
             nav.trailingAnchor.constraint(equalTo: toolbar.trailingAnchor, constant: -18), nav.centerYAnchor.constraint(equalTo: toolbar.centerYAnchor),
-            pathField.heightAnchor.constraint(equalToConstant: 32), pathField.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
-            filterField.widthAnchor.constraint(equalToConstant: 220)])
+            pathField.heightAnchor.constraint(equalToConstant: 32), pathField.widthAnchor.constraint(greaterThanOrEqualToConstant: isSecondaryPane ? 120 : 240)])
+        if !isSecondaryPane { filterField.widthAnchor.constraint(equalToConstant: 220).isActive = true }
+        sidebar.isHidden = isSecondaryPane
+        inspector.isHidden = isSecondaryPane
 
         let treeColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("tree"))
         tree.addTableColumn(treeColumn); tree.outlineTableColumn = treeColumn; tree.headerView = nil
@@ -279,7 +700,8 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         table.registerForDraggedTypes([.fileURL])
         table.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
-        table.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]
+        table.sortDescriptors = [NSSortDescriptor(key: "modified", ascending: false)]
+        if isSecondaryPane { setCompactColumns(true) }
         table.openSelection = { [weak self] in self?.openSelected() }
         table.goUp = { [weak self] in self?.goUp() }
         table.renameSelection = { [weak self] in self?.renameSelected() }
@@ -294,6 +716,7 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
             scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
             scroll.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16)])
+        view.addSubview(gazeMarker)
         message.translatesAutoresizingMaskIntoConstraints = false; message.maximumNumberOfLines = 4
         message.alignment = .center; content.addSubview(message)
         NSLayoutConstraint.activate([message.centerXAnchor.constraint(equalTo: content.centerXAnchor),
@@ -338,8 +761,49 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
 
     override func viewDidLayout() {
         super.viewDidLayout()
-        let width: CGFloat = view.bounds.width < 1150 ? 0 : 280
+        let width: CGFloat = isSecondaryPane || secondaryPane != nil || view.bounds.width < 1150 ? 0 : 280
         if inspectorWidth.constant != width { inspectorWidth.constant = width; inspector.isHidden = width == 0 }
+    }
+
+    @objc func toggleSplitView() {
+        guard !isSecondaryPane else { return }
+        if let pane = secondaryPane {
+            guard !pane.hasPendingFileOperation else { NSSound.beep(); return }
+            secondaryWidth.isActive = false
+            equalPaneWidths.isActive = false
+            pane.view.removeFromSuperview()
+            pane.removeFromParent()
+            secondaryPane = nil
+            secondaryWidth.isActive = true
+            setCompactColumns(false)
+            view.needsLayout = true
+            return
+        }
+        let pane = ExplorerController(initialURL: home, isSecondaryPane: true)
+        pane.onMovedFiles = { [weak self] folders in
+            self?.refreshAfterMove(in: folders)
+            self?.onMovedFiles?(folders)
+        }
+        secondaryPane = pane
+        addChild(pane)
+        pane.view.translatesAutoresizingMaskIntoConstraints = false
+        secondaryHost.addSubview(pane.view)
+        NSLayoutConstraint.activate([
+            pane.view.leadingAnchor.constraint(equalTo: secondaryHost.leadingAnchor, constant: 1),
+            pane.view.trailingAnchor.constraint(equalTo: secondaryHost.trailingAnchor),
+            pane.view.topAnchor.constraint(equalTo: secondaryHost.topAnchor),
+            pane.view.bottomAnchor.constraint(equalTo: secondaryHost.bottomAnchor)
+        ])
+        secondaryHost.wantsLayer = true
+        secondaryHost.layer?.backgroundColor = NSColor.separatorColor.cgColor
+        secondaryWidth.isActive = false
+        equalPaneWidths.isActive = true
+        setCompactColumns(true)
+        view.needsLayout = true
+    }
+
+    private func setCompactColumns(_ compact: Bool) {
+        for column in table.tableColumns where column.identifier.rawValue != "name" { column.isHidden = compact }
     }
 
     private func navigate(_ url: URL, historyTarget: Int? = nil, addHistory: Bool = true, selecting selectionURL: URL? = nil, preserveViewState: Bool = false, selectingURLs: [URL] = []) {
@@ -365,8 +829,10 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
                 self.pathField.stringValue = url.path
                 self.titleField.stringValue = url.path == "/" ? "Macintosh HD" : url.lastPathComponent
                 self.subtitle.stringValue = url.deletingLastPathComponent().path
-                self.view.window?.representedURL = url
-                self.view.window?.title = url.path == "/" ? "Macintosh HD" : url.lastPathComponent
+                if !self.isSecondaryPane {
+                    self.view.window?.representedURL = url
+                    self.view.window?.title = url.path == "/" ? "Macintosh HD" : url.lastPathComponent
+                }
                 self.onLocationChange?()
                 self.filterField.stringValue = savedFilter; self.table.deselectAll(nil); self.applyFilter()
                 if preserveViewState {
@@ -509,6 +975,1083 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
             if result == .OK, let url = panel.url { self?.navigate(url) }
         }
     }
+
+    @objc func toggleVoiceCommands() {
+        VoiceCommandManager.shared.toggle(window: view.window)
+        updateMicButton()
+    }
+
+    @objc private func toggleEyeTracking() {
+        if eyeTrackingActive {
+            stopEyeTracking()
+            showVoiceFeedback("Eye tracking paused")
+            return
+        }
+        let startID = UUID()
+        eyeStartID = startID
+        eyeTracker.onSample = { [weak self] features in self?.handleEyeSample(features) }
+        eyeTracker.start { [weak self] error in
+            guard let self else { return }
+            guard self.eyeStartID == startID else { self.eyeTracker.stop(); return }
+            if let error {
+                self.showVoiceFeedback(error)
+                return
+            }
+            self.eyeTrackingActive = true
+            self.updateEyeButton()
+            if self.eyeCalibration == nil { self.beginEyeCalibration() }
+        }
+    }
+
+    private func stopEyeTracking() {
+        eyeStartID = UUID()
+        eyeTrackingActive = false
+        eyeCalibration = nil
+        eyeTracker.onSample = nil
+        eyeTracker.stop()
+        endEyeCalibration()
+        recentEyeFeatures.removeAll()
+        gazePoint = nil
+        gazeMarker.isHidden = true
+        updateEyeButton()
+    }
+
+    private func updateEyeButton() {
+        eyeButton?.image = NSImage(systemSymbolName: eyeTrackingActive ? "eye.fill" : "eye", accessibilityDescription: "Eye tracking")
+        eyeButton?.contentTintColor = eyeTrackingActive ? .systemTeal : Theme.secondary
+        eyeButton?.toolTip = eyeTrackingActive ? "Eye tracking on. Click to pause." : "Start eye tracking and calibrate the camera"
+    }
+
+    private func beginEyeCalibration() {
+        eyeCalibrationIndex = 0
+        eyeCalibrationSamples.removeAll()
+        let overlay = EyeCalibrationView(frame: view.bounds)
+        overlay.target = eyeCalibrationTargets[0]
+        overlay.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(overlay)
+        NSLayoutConstraint.activate([
+            overlay.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            overlay.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            overlay.topAnchor.constraint(equalTo: view.topAnchor),
+            overlay.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+        ])
+        eyeCalibrationView = overlay
+        eyeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.eyeCalibrationView != nil, event.window === self.view.window else { return event }
+            if event.keyCode == 49 {
+                self.captureEyeCalibrationPoint()
+                return nil
+            }
+            if event.keyCode == 53 {
+                self.stopEyeTracking()
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func endEyeCalibration() {
+        if let eyeKeyMonitor { NSEvent.removeMonitor(eyeKeyMonitor) }
+        eyeKeyMonitor = nil
+        eyeCalibrationView?.removeFromSuperview()
+        eyeCalibrationView = nil
+    }
+
+    private func captureEyeCalibrationPoint() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let recent = recentEyeFeatures.filter { now - $0.time < 0.35 }
+        guard !recent.isEmpty else {
+            eyeCalibrationView?.message = "Face not detected. Keep both eyes visible."
+            return
+        }
+        let average = (0..<5).map { index in
+            recent.reduce(0.0) { $0 + $1.values[index] } / Double(recent.count)
+        }
+        eyeCalibrationSamples.append((average, eyeCalibrationTargets[eyeCalibrationIndex]))
+        eyeCalibrationIndex += 1
+        if eyeCalibrationIndex == eyeCalibrationTargets.count {
+            guard let model = EyeCalibrationModel(samples: eyeCalibrationSamples) else {
+                stopEyeTracking()
+                showVoiceFeedback("Eye calibration failed. Try again.")
+                return
+            }
+            eyeCalibration = model
+            endEyeCalibration()
+            showVoiceFeedback("Eye tracking ready")
+        } else {
+            eyeCalibrationView?.step = eyeCalibrationIndex + 1
+            eyeCalibrationView?.target = eyeCalibrationTargets[eyeCalibrationIndex]
+            eyeCalibrationView?.message = "Press Escape to cancel"
+        }
+    }
+
+    private func handleEyeSample(_ features: [Double]?) {
+        guard eyeTrackingActive else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let features {
+            recentEyeFeatures.append((now, features))
+            recentEyeFeatures.removeAll { now - $0.time > 0.4 }
+        } else {
+            recentEyeFeatures.removeAll()
+        }
+        guard eyeCalibrationView == nil, let features, let point = eyeCalibration?.point(for: features) else {
+            gazePoint = nil
+            gazeMarker.isHidden = true
+            return
+        }
+        let measured = CGPoint(x: point.x * view.bounds.width, y: point.y * view.bounds.height)
+        if let prior = gazePoint {
+            gazePoint = CGPoint(x: prior.x * 0.7 + measured.x * 0.3,
+                                y: prior.y * 0.7 + measured.y * 0.3)
+        } else {
+            gazePoint = measured
+        }
+        if let gazePoint {
+            gazeMarker.frame.origin = CGPoint(x: gazePoint.x - 10, y: gazePoint.y - 10)
+            gazeMarker.isHidden = false
+        }
+    }
+
+    @objc func showVoiceCommandsReference() {
+        VoiceCommandsWindowController.shared.show()
+    }
+
+    private func updateMicButton() {
+        let isListening = VoiceCommandManager.shared.isListening
+        micButton?.image = NSImage(systemSymbolName: isListening ? "mic.fill" : "mic.slash.fill", accessibilityDescription: "Voice Commands")
+        micButton?.contentTintColor = isListening ? NSColor.systemGreen : Theme.secondary
+        micButton?.toolTip = isListening ? "Listening for voice commands. Speak into your microphone (e.g. 'open my projects'). Click to pause." : "Voice commands paused. Click to listen."
+    }
+
+    @objc private func voiceListeningStateChanged(_ notification: Notification) {
+        updateMicButton()
+    }
+
+    @objc private func voiceFeedbackReceived(_ notification: Notification) {
+        if let message = notification.object as? String {
+            showVoiceFeedback(message)
+        }
+    }
+
+    @objc private func voiceLiveTranscriptReceived(_ notification: Notification) {
+        if let transcript = notification.object as? String {
+            status.stringValue = "🎙️ Hearing: \"\(transcript)\"…"
+            micButton?.contentTintColor = NSColor.systemBlue
+        }
+    }
+
+    func openFolder(_ url: URL) {
+        navigate(url)
+    }
+
+    func showVoiceFeedback(_ text: String) {
+        status.stringValue = "🎙️ \(text)"
+        micButton?.contentTintColor = NSColor.systemBlue
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            guard let self = self else { return }
+            self.updateMicButton()
+            if VoiceCommandManager.shared.isListening {
+                self.status.stringValue = "🎙️ Listening… Speak into your microphone (e.g. \"open my projects\")"
+            }
+        }
+    }
+
+    private func findFileIndex(matching rawTarget: String, onlyFolders: Bool = false) -> Int? {
+        let target = rawTarget.trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return nil }
+
+        let candidates = visibleEntries.enumerated().filter { !onlyFolders || $0.element.canBrowse }
+
+        // Tier 1: Exact case-insensitive match (full name or without extension)
+        if let exact = candidates.first(where: {
+            $0.element.name.localizedCaseInsensitiveCompare(target) == .orderedSame ||
+            $0.element.url.deletingPathExtension().lastPathComponent.localizedCaseInsensitiveCompare(target) == .orderedSame
+        }) {
+            return exact.offset
+        }
+        // Substring match
+        if let match = candidates.first(where: { $0.element.name.localizedCaseInsensitiveContains(target) }) {
+            return match.offset
+        }
+
+        // Tier 2: Alphanumeric-normalized match (handles "blue jay" -> "bluejay", "test cases" -> "Test_Cases", etc.)
+        let targetNorm = target.lowercased().filter { $0.isLetter || $0.isNumber }
+        if !targetNorm.isEmpty {
+            let tier2Matches = candidates.filter { entry in
+                let fileNorm = entry.element.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                return fileNorm.contains(targetNorm)
+            }
+            if let best = tier2Matches.min(by: { a, b in
+                let aNorm = a.element.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                let bNorm = b.element.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                let aExact = aNorm == targetNorm || a.element.url.deletingPathExtension().lastPathComponent.lowercased().filter { $0.isLetter || $0.isNumber } == targetNorm
+                let bExact = bNorm == targetNorm || b.element.url.deletingPathExtension().lastPathComponent.lowercased().filter { $0.isLetter || $0.isNumber } == targetNorm
+                if aExact != bExact { return aExact }
+                let aStarts = aNorm.starts(with: targetNorm)
+                let bStarts = bNorm.starts(with: targetNorm)
+                if aStarts != bStarts { return aStarts }
+                return aNorm.count < bNorm.count
+            }) {
+                return best.offset
+            }
+        }
+
+        // Tier 3: All words match (handles words spoken with different separators or word orders)
+        let words = target.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        if words.count > 1 {
+            let wordMatches = candidates.filter { entry in
+                let fileNorm = entry.element.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                return words.allSatisfy { fileNorm.contains($0) }
+            }
+            if let best = wordMatches.min(by: { a, b in
+                let aNorm = a.element.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                let bNorm = b.element.name.lowercased().filter { $0.isLetter || $0.isNumber }
+                return aNorm.count < bNorm.count
+            }) {
+                return best.offset
+            }
+        }
+
+        return nil
+    }
+
+    private func resolveOrdinalIndices(from text: String, position: String? = nil, onlyFolders: Bool = false) -> [Int]? {
+        guard !visibleEntries.isEmpty else { return nil }
+
+        let lower = text.lowercased()
+
+        // 1. Identify candidate entry indices
+        let wantsFolder = onlyFolders || lower.contains("folder") || lower.contains("directory")
+        let wantsFile = !wantsFolder && (lower.contains("file") || lower.contains("document"))
+
+        let candidateIndices: [Int]
+        if wantsFolder {
+            let folderIndices = visibleEntries.indices.filter { visibleEntries[$0].canBrowse }
+            candidateIndices = folderIndices.isEmpty ? Array(visibleEntries.indices) : folderIndices
+        } else if wantsFile {
+            let fileIndices = visibleEntries.indices.filter { !visibleEntries[$0].canBrowse }
+            candidateIndices = fileIndices.isEmpty ? Array(visibleEntries.indices) : fileIndices
+        } else {
+            candidateIndices = Array(visibleEntries.indices)
+        }
+
+        guard !candidateIndices.isEmpty else { return nil }
+
+        let wordNumbers: [String: Int] = [
+            "one": 1, "won": 1, "two": 2, "to": 2, "too": 2, "three": 3,
+            "four": 4, "for": 4, "fore": 4, "five": 5, "six": 6,
+            "seven": 7, "eight": 8, "ate": 8, "nine": 9, "ten": 10,
+            "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20
+        ]
+
+        func parseCount(_ str: String) -> Int? {
+            if let n = Int(str), n > 0 { return n }
+            return wordNumbers[str]
+        }
+
+        // 2. Check for "first N" or "top N" (e.g. "first 3", "first three", "first to", "top 5 files")
+        let firstNPattern = #"\b(?:first|top)\s+(\d+|one|won|two|to|too|three|four|for|fore|five|six|seven|eight|ate|nine|ten|eleven|twelve)\b"#
+        if let firstNRegex = try? NSRegularExpression(pattern: firstNPattern),
+           let match = firstNRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+           let numRange = Range(match.range(at: 1), in: lower),
+           let count = parseCount(String(lower[numRange])) {
+            let clamped = min(count, candidateIndices.count)
+            return Array(candidateIndices.prefix(clamped))
+        }
+
+        // 3. Check for "last N" or "bottom N" (e.g. "last 2", "last to", "last three files")
+        let lastNPattern = #"\b(?:last|bottom)\s+(\d+|one|won|two|to|too|three|four|for|fore|five|six|seven|eight|ate|nine|ten|eleven|twelve)\b"#
+        if let lastNRegex = try? NSRegularExpression(pattern: lastNPattern),
+           let match = lastNRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+           let numRange = Range(match.range(at: 1), in: lower),
+           let count = parseCount(String(lower[numRange])) {
+            let clamped = min(count, candidateIndices.count)
+            return Array(candidateIndices.suffix(clamped))
+        }
+
+        // 4. Check for "select N files" / "choose N files"
+        let countFilesPattern = #"\b(?:select|choose|delete|copy|remove)\s+(\d+|two|to|too|three|four|for|fore|five|six|seven|eight|ate|nine|ten)\s+(?:files?|items?|folders?)\b"#
+        if let countFilesRegex = try? NSRegularExpression(pattern: countFilesPattern),
+           let match = countFilesRegex.firstMatch(in: lower, range: NSRange(lower.startIndex..., in: lower)),
+           let numRange = Range(match.range(at: 1), in: lower),
+           let count = parseCount(String(lower[numRange])) {
+            let clamped = min(count, candidateIndices.count)
+            return Array(candidateIndices.prefix(clamped))
+        }
+
+        // 5. Single ordinal fallback
+        var targetOrdinal: Int? = nil
+        var isLast = false
+
+        if let pos = position {
+            switch pos {
+            case "first": targetOrdinal = 0
+            case "second": targetOrdinal = 1
+            case "third": targetOrdinal = 2
+            case "fourth": targetOrdinal = 3
+            case "fifth": targetOrdinal = 4
+            case "last": isLast = true
+            default: break
+            }
+        }
+
+        if targetOrdinal == nil && !isLast {
+            if lower.contains("first") || lower.contains("1st") || lower.contains("top") || lower.contains("topmost") {
+                targetOrdinal = 0
+            } else if lower.contains("second") || lower.contains("2nd") {
+                targetOrdinal = 1
+            } else if lower.contains("third") || lower.contains("3rd") {
+                targetOrdinal = 2
+            } else if lower.contains("fourth") || lower.contains("4th") {
+                targetOrdinal = 3
+            } else if lower.contains("fifth") || lower.contains("5th") {
+                targetOrdinal = 4
+            } else if lower.contains("sixth") || lower.contains("6th") {
+                targetOrdinal = 5
+            } else if lower.contains("seventh") || lower.contains("7th") {
+                targetOrdinal = 6
+            } else if lower.contains("eighth") || lower.contains("8th") {
+                targetOrdinal = 7
+            } else if lower.contains("ninth") || lower.contains("9th") {
+                targetOrdinal = 8
+            } else if lower.contains("tenth") || lower.contains("10th") {
+                targetOrdinal = 9
+            } else if lower.contains("last") || lower.contains("bottom") || lower.contains("bottommost") {
+                isLast = true
+            }
+        }
+
+        if isLast, let lastIndex = candidateIndices.last {
+            return [lastIndex]
+        } else if let ord = targetOrdinal {
+            if ord < candidateIndices.count {
+                return [candidateIndices[ord]]
+            } else if let lastIndex = candidateIndices.last {
+                return [lastIndex]
+            }
+        }
+
+        return nil
+    }
+
+    private func resolveOrdinalIndex(from text: String, position: String? = nil, onlyFolders: Bool = false) -> Int? {
+        resolveOrdinalIndices(from: text, position: position, onlyFolders: onlyFolders)?.first
+    }
+
+    private func resolveExtensionOrTypeIndices(from text: String) -> (indices: [Int], label: String)? {
+        guard !visibleEntries.isEmpty else { return nil }
+        let lower = text.lowercased()
+
+        let clean = lower.replacingOccurrences(of: "select all ", with: "")
+            .replacingOccurrences(of: "choose all ", with: "")
+            .replacingOccurrences(of: "delete all ", with: "")
+            .replacingOccurrences(of: "copy all ", with: "")
+            .replacingOccurrences(of: "deselect all ", with: "")
+            .replacingOccurrences(of: "all ", with: "")
+            .trimmingCharacters(in: .punctuationCharacters)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var targetType = clean
+        for suffix in [" files", " file", " items", " item", " documents", " document"] {
+            if targetType.hasSuffix(suffix) {
+                targetType = String(targetType.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        targetType = targetType.replacingOccurrences(of: "dot ", with: "").trimmingCharacters(in: CharacterSet(charactersIn: "."))
+
+        guard !targetType.isEmpty else {
+            if lower.contains("all") {
+                return (Array(visibleEntries.indices), "all")
+            }
+            return nil
+        }
+
+        if targetType == "folder" || targetType == "folders" || targetType == "directories" || targetType == "directory" {
+            let indices = visibleEntries.indices.filter { visibleEntries[$0].canBrowse }
+            return (indices, "folder")
+        }
+
+        if targetType == "file" || targetType == "files" {
+            let indices = visibleEntries.indices.filter { !visibleEntries[$0].canBrowse }
+            return (indices, "file")
+        }
+
+        let imageExts: Set<String> = ["png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "tiff", "bmp", "ico"]
+        let videoExts: Set<String> = ["mp4", "mov", "m4v", "mkv", "avi", "webm", "wmv"]
+        let audioExts: Set<String> = ["mp3", "m4a", "wav", "flac", "aac", "ogg"]
+        let docExts: Set<String> = ["pdf", "docx", "doc", "txt", "rtf", "md", "pages", "numbers", "key", "xlsx", "xls", "csv"]
+
+        if targetType == "image" || targetType == "images" || targetType == "picture" || targetType == "pictures" || targetType == "photo" || targetType == "photos" {
+            let indices = visibleEntries.indices.filter { !visibleEntries[$0].canBrowse && imageExts.contains(visibleEntries[$0].url.pathExtension.lowercased()) }
+            return (indices, "image")
+        }
+
+        if targetType == "video" || targetType == "videos" || targetType == "movie" || targetType == "movies" {
+            let indices = visibleEntries.indices.filter { !visibleEntries[$0].canBrowse && videoExts.contains(visibleEntries[$0].url.pathExtension.lowercased()) }
+            return (indices, "video")
+        }
+
+        if targetType == "audio" || targetType == "music" || targetType == "sound" || targetType == "song" || targetType == "songs" {
+            let indices = visibleEntries.indices.filter { !visibleEntries[$0].canBrowse && audioExts.contains(visibleEntries[$0].url.pathExtension.lowercased()) }
+            return (indices, "audio")
+        }
+
+        if targetType == "document" || targetType == "documents" || targetType == "doc" || targetType == "docs" {
+            let indices = visibleEntries.indices.filter { !visibleEntries[$0].canBrowse && docExts.contains(visibleEntries[$0].url.pathExtension.lowercased()) }
+            return (indices, "document")
+        }
+
+        let matchedIndices = visibleEntries.indices.filter {
+            let entry = visibleEntries[$0]
+            guard !entry.canBrowse else { return false }
+            return entry.url.pathExtension.localizedCaseInsensitiveCompare(targetType) == .orderedSame
+        }
+
+        if !matchedIndices.isEmpty {
+            return (matchedIndices, ".\(targetType)")
+        }
+
+        if lower.contains("all") {
+            let fallback = visibleEntries.indices.filter {
+                let entry = visibleEntries[$0]
+                return entry.url.pathExtension.localizedCaseInsensitiveContains(targetType) ||
+                       entry.name.localizedCaseInsensitiveContains(targetType)
+            }
+            if !fallback.isEmpty {
+                return (fallback, targetType)
+            }
+        }
+
+        return nil
+    }
+
+    func handleVoiceCommand(_ command: String, originalText: String) -> VoiceCommandResult {
+        let lower = command.lowercased().trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if lower != "deselect" && lower != "unselect" {
+            pendingDeselectWorkItem?.cancel()
+            pendingDeselectWorkItem = nil
+        }
+
+        // 0. Active Name Sheet/Dialog interaction (New Folder or Rename modal dialog)
+        if let activeAlert = activeNameAlert {
+            pendingNewFolderWorkItem?.cancel()
+            pendingNewFolderWorkItem = nil
+
+            // Cancel / Dismiss commands
+            let isCancel = lower == "cancel" ||
+                           lower == "cancel that" ||
+                           lower == "escape" ||
+                           lower == "close" ||
+                           lower == "dismiss" ||
+                           lower == "never mind" ||
+                           lower == "nevermind" ||
+                           lower == "abort" ||
+                           lower == "exit" ||
+                           lower == "stop" ||
+                           lower == "go back" ||
+                           lower == "back" ||
+                           lower.contains("cancel") ||
+                           lower.contains("escape") ||
+                           lower.contains("never mind") ||
+                           lower.contains("nevermind") ||
+                           lower.contains("abort") ||
+                           lower.contains("dismiss") ||
+                           lower.hasSuffix(" close") ||
+                           lower.hasSuffix(" stop") ||
+                           lower.hasSuffix(" exit")
+            if isCancel {
+                view.window?.endSheet(activeAlert.alert.window, returnCode: .alertSecondButtonReturn)
+                activeNameAlert = nil
+                showVoiceFeedback("Cancelled")
+                return .handledAndCycle
+            }
+
+            // Confirm / Create / Save commands
+            let confirmWords = ["create", "save", "confirm", "rename", "done", "ok", "okay", "enter", "finish", "finished", "submit"]
+            if confirmWords.contains(lower) {
+                view.window?.endSheet(activeAlert.alert.window, returnCode: .alertFirstButtonReturn)
+                activeNameAlert = nil
+                return .handledAndCycle
+            }
+            for word in confirmWords {
+                let suffix = " " + word
+                if lower.hasSuffix(suffix) {
+                    let directName = String(originalText.dropLast(suffix.count)).trimmingCharacters(in: CharacterSet(charactersIn: ".?!,;\"'").union(.whitespacesAndNewlines))
+                    if !directName.isEmpty {
+                        activeAlert.input.stringValue = directName
+                    }
+                    view.window?.endSheet(activeAlert.alert.window, returnCode: .alertFirstButtonReturn)
+                    activeNameAlert = nil
+                    return .handledAndCycle
+                }
+            }
+
+            // Clear text field
+            if lower == "clear" || lower == "clear name" || lower == "clear text" || lower == "erase" || lower == "delete name" {
+                activeAlert.input.stringValue = ""
+                showVoiceFeedback("Cleared name")
+                return .handledAndCycle
+            }
+            for prefix in ["new folder ", "create folder ", "make folder "] {
+                if lower.starts(with: prefix) {
+                    let directName = String(originalText.dropFirst(prefix.count)).trimmingCharacters(in: CharacterSet(charactersIn: ".?!,;\"'").union(.whitespacesAndNewlines))
+                    if !directName.isEmpty {
+                        activeAlert.input.stringValue = directName
+                        view.window?.endSheet(activeAlert.alert.window, returnCode: .alertFirstButtonReturn)
+                        activeNameAlert = nil
+                        return .handledAndCycle
+                    }
+                }
+            }
+            var newName: String? = nil
+            for prefix in ["name it ", "call it ", "set name to ", "set name ", "name "] {
+                if lower.starts(with: prefix) {
+                    newName = String(originalText.dropFirst(prefix.count))
+                    break
+                }
+            }
+            if let name = newName {
+                let trimmed = name.trimmingCharacters(in: CharacterSet(charactersIn: ".?!,;\"'").union(.whitespacesAndNewlines))
+                if !trimmed.isEmpty {
+                    activeAlert.input.stringValue = trimmed
+                    activeAlert.input.selectText(nil)
+                    showVoiceFeedback("Name: \"\(trimmed)\"")
+                    return .handledKeepListening
+                }
+            }
+            // If the user speaks any other phrase while the dialog is open, treat it as the folder/file name!
+            let trimmed = originalText.trimmingCharacters(in: CharacterSet(charactersIn: ".?!,;\"'").union(.whitespacesAndNewlines))
+            if !trimmed.isEmpty {
+                activeAlert.input.stringValue = trimmed
+                activeAlert.input.selectText(nil)
+                showVoiceFeedback("Name: \"\(trimmed)\"")
+                return .handledKeepListening
+            }
+            return .handledKeepListening // While modal is active, swallow other commands to preserve dialog state
+        }
+
+        // 1. Navigation History
+        if lower == "go back" || lower == "back" {
+            if historyIndex > 0 {
+                goBack()
+                showVoiceFeedback("Went back")
+            } else {
+                showVoiceFeedback("At start of history")
+            }
+            return .handledAndCycle
+        }
+        if lower == "go forward" || lower == "forward" {
+            if historyIndex + 1 < history.count {
+                goForward()
+                showVoiceFeedback("Went forward")
+            } else {
+                showVoiceFeedback("At end of history")
+            }
+            return .handledAndCycle
+        }
+        if lower == "go up" || lower == "parent folder" || lower == "enclosing folder" || lower == "up" {
+            if let url = currentURL, url.path != "/" {
+                goUp()
+                showVoiceFeedback("Enclosing folder")
+                return .handledAndCycle
+            }
+        }
+        if lower == "refresh" || lower == "reload" {
+            refresh()
+            showVoiceFeedback("Refreshed")
+            return .handledAndCycle
+        }
+
+        // 2. Search / Filter
+        if lower == "clear filter" || lower == "reset filter" || lower == "show all" || lower == "clear search" {
+            filterField.stringValue = ""
+            applyFilter()
+            showVoiceFeedback("Filter cleared")
+            return .handledAndCycle
+        }
+        if lower.hasPrefix("filter ") || lower.hasPrefix("search ") || lower.hasPrefix("find ") {
+            var query = lower
+            for prefix in ["filter ", "search ", "find "] {
+                if query.hasPrefix(prefix) {
+                    query = String(query.dropFirst(prefix.count))
+                    break
+                }
+            }
+            query = query.trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !query.isEmpty {
+                filterField.stringValue = query
+                applyFilter()
+                showVoiceFeedback("Filtered: \"\(query)\"")
+                return .handledAndCycle
+            }
+        }
+
+        // 3. Selection
+        if lower == "select this" || lower == "select this file" || lower == "select this item" {
+            if let window = view.window,
+               let sourcePoint = eyeTrackingActive ? gazePoint.map({ table.convert($0, from: view) })
+                                                 : Optional(table.convert(window.mouseLocationOutsideOfEventStream, from: nil)) {
+                let point = sourcePoint
+                let row = table.visibleRect.contains(point) ? table.row(at: point) : -1
+                if visibleEntries.indices.contains(row) {
+                    window.makeFirstResponder(table)
+                    table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    updateInspector()
+                    showVoiceFeedback("Selected \"\(visibleEntries[row].name)\"")
+                    return .handledAndCycle
+                }
+            }
+            showVoiceFeedback(eyeTrackingActive ? "No file at gaze point" : "No file under the pointer")
+            return .handledAndCycle
+        }
+
+        if lower == "select all" ||
+           lower == "select all files" ||
+           lower == "select all items" ||
+           lower == "select everything" ||
+           lower == "select all of them" ||
+           lower == "choose all" ||
+           lower == "highlight all" ||
+           lower == "select all rows" {
+            view.window?.makeFirstResponder(table)
+            if !visibleEntries.isEmpty {
+                table.selectRowIndexes(IndexSet(integersIn: 0..<visibleEntries.count), byExtendingSelection: false)
+                updateInspector()
+                showVoiceFeedback("Selected all (\(visibleEntries.count) items)")
+            } else {
+                showVoiceFeedback("No items to select")
+            }
+            return .handledAndCycle
+        }
+
+        // Select all by type/extension (e.g. "select all png", "select all swift", "select all folders")
+        if lower.starts(with: "select all ") || lower.starts(with: "choose all ") {
+            let prefix = lower.starts(with: "select all ") ? "select all " : "choose all "
+            let rawTarget = lower.dropFirst(prefix.count).trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rawTarget.isEmpty {
+                let matchingIndices: [Int]
+                if rawTarget == "folders" || rawTarget == "folder" || rawTarget == "directories" {
+                    matchingIndices = visibleEntries.indices.filter { visibleEntries[$0].canBrowse }
+                } else if rawTarget == "files" {
+                    matchingIndices = visibleEntries.indices.filter { !visibleEntries[$0].canBrowse }
+                } else {
+                    matchingIndices = visibleEntries.indices.filter {
+                        let entry = visibleEntries[$0]
+                        return entry.url.pathExtension.lowercased() == rawTarget ||
+                               entry.name.localizedCaseInsensitiveContains(rawTarget)
+                    }
+                }
+                if !matchingIndices.isEmpty {
+                    view.window?.makeFirstResponder(table)
+                    table.selectRowIndexes(IndexSet(matchingIndices), byExtendingSelection: false)
+                    updateInspector()
+                    showVoiceFeedback("Selected \(matchingIndices.count) \(rawTarget) item(s)")
+                    return .handledAndCycle
+                }
+            }
+        }
+
+        // Explicit Deselect all: "deselect all", "clear selection", "unselect all"
+        if lower == "deselect all" ||
+           lower == "clear selection" ||
+           lower == "unselect all" {
+            pendingDeselectWorkItem?.cancel()
+            pendingDeselectWorkItem = nil
+            table.deselectAll(nil)
+            updateInspector()
+            showVoiceFeedback("Deselected all")
+            return .handledAndCycle
+        }
+
+        // Deselect specific item: "deselect <name>", "unselect <name>", "remove from selection <name>"
+        if lower.starts(with: "deselect ") || lower.starts(with: "unselect ") || lower.starts(with: "remove from selection ") {
+            pendingDeselectWorkItem?.cancel()
+            pendingDeselectWorkItem = nil
+            var target = lower
+            for prefix in ["deselect ", "unselect ", "remove from selection "] {
+                if target.starts(with: prefix) {
+                    target = String(target.dropFirst(prefix.count))
+                    break
+                }
+            }
+            target = target.trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+            if target != "all" {
+                if target.contains(" and ") {
+                    let parts = target.components(separatedBy: " and ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                    var newSelection = table.selectedRowIndexes
+                    var deselectedCount = 0
+                    for part in parts {
+                        if let index = findFileIndex(matching: part) {
+                            if newSelection.contains(index) {
+                                newSelection.remove(index)
+                                deselectedCount += 1
+                            }
+                        }
+                    }
+                    if deselectedCount > 0 {
+                        table.selectRowIndexes(newSelection, byExtendingSelection: false)
+                        updateInspector()
+                        showVoiceFeedback("Deselected \(deselectedCount) item(s)")
+                        return .handledAndCycle
+                    }
+                } else if let index = findFileIndex(matching: target) {
+                    var newSelection = table.selectedRowIndexes
+                    newSelection.remove(index)
+                    table.selectRowIndexes(newSelection, byExtendingSelection: false)
+                    updateInspector()
+                    showVoiceFeedback("Deselected \"\(visibleEntries[index].name)\"")
+                    return .handledAndCycle
+                }
+            }
+        }
+
+        // Standalone "deselect" / "unselect":
+        // Debounce by 0.5s so if the user is mid-sentence saying "deselect <filename>", we don't prematurely deselect all!
+        if lower == "deselect" || lower == "unselect" {
+            pendingDeselectWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.table.deselectAll(nil)
+                self.updateInspector()
+                self.showVoiceFeedback("Deselected all")
+                VoiceCommandManager.shared.cycleRecognitionTask()
+                self.pendingDeselectWorkItem = nil
+            }
+            pendingDeselectWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: workItem)
+            return .handledKeepListening
+        }
+
+        // Add to selection: "also select <name>", "add <name> to selection", "select <name> also"
+        if lower.starts(with: "also select ") || lower.starts(with: "add ") || lower.starts(with: "select also ") {
+            var target = lower
+            for prefix in ["also select ", "add ", "select also "] {
+                if target.starts(with: prefix) {
+                    target = String(target.dropFirst(prefix.count))
+                    break
+                }
+            }
+            if target.hasSuffix(" to selection") {
+                target = String(target.dropLast(" to selection".count))
+            }
+            target = target.trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let index = findFileIndex(matching: target) {
+                view.window?.makeFirstResponder(table)
+                table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: true)
+                table.scrollRowToVisible(index)
+                updateInspector()
+                showVoiceFeedback("Added \"\(visibleEntries[index].name)\" to selection (\(table.selectedRowIndexes.count) selected)")
+                return .handledAndCycle
+            }
+        }
+
+        // Select multiple items with "and" or single item
+        if lower.hasPrefix("select ") || lower.hasPrefix("choose ") {
+            if let ordinalIndices = resolveOrdinalIndices(from: lower), !ordinalIndices.isEmpty {
+                view.window?.makeFirstResponder(table)
+                table.selectRowIndexes(IndexSet(ordinalIndices), byExtendingSelection: false)
+                if let first = ordinalIndices.first { table.scrollRowToVisible(first) }
+                updateInspector()
+                if ordinalIndices.count == 1 {
+                    showVoiceFeedback("Selected \"\(visibleEntries[ordinalIndices[0]].name)\"")
+                } else {
+                    showVoiceFeedback("Selected \(ordinalIndices.count) files")
+                }
+                return .handledAndCycle
+            }
+
+            var target = lower
+            for prefix in ["select ", "choose "] {
+                if target.hasPrefix(prefix) {
+                    target = String(target.dropFirst(prefix.count))
+                    break
+                }
+            }
+            target = target.trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if target.contains(" and ") {
+                let parts = target.components(separatedBy: " and ").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+                var matchedIndices: [Int] = []
+                for part in parts {
+                    if let index = findFileIndex(matching: part) {
+                        matchedIndices.append(index)
+                    }
+                }
+                if !matchedIndices.isEmpty {
+                    view.window?.makeFirstResponder(table)
+                    table.selectRowIndexes(IndexSet(matchedIndices), byExtendingSelection: false)
+                    updateInspector()
+                    showVoiceFeedback("Selected \(matchedIndices.count) items")
+                    return .handledAndCycle
+                }
+            }
+
+            if let index = findFileIndex(matching: target) {
+                view.window?.makeFirstResponder(table)
+                table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+                table.scrollRowToVisible(index)
+                updateInspector()
+                showVoiceFeedback("Selected \"\(visibleEntries[index].name)\"")
+                return .handledAndCycle
+            }
+        }
+
+        // 4. File Actions
+        if lower == "preview" || lower == "quick look" {
+            if !selectedURLs.isEmpty {
+                toggleQuickLook()
+                showVoiceFeedback("Quick Look")
+                return .handledAndCycle
+            } else {
+                showVoiceFeedback("No file selected to preview")
+                return .handledAndCycle
+            }
+        }
+        if lower == "close preview" || lower == "dismiss preview" {
+            if let panel = controlledPreviewPanel, panel.isVisible {
+                panel.orderOut(nil)
+                view.window?.makeFirstResponder(table)
+                showVoiceFeedback("Preview closed")
+                return .handledAndCycle
+            }
+        }
+        if lower == "open" || lower == "open file" || lower == "open selection" {
+            if !selectedURLs.isEmpty {
+                openSelected()
+                showVoiceFeedback("Opened selection")
+                return .handledAndCycle
+            }
+        }
+
+        // Check for direct folder creation with name: "create folder <name>", "new folder <name>", "make folder <name>"
+        var directFolderName: String? = nil
+        for prefix in ["new folder ", "create folder ", "make folder "] {
+            if lower.starts(with: prefix) {
+                directFolderName = String(originalText.dropFirst(prefix.count))
+                break
+            }
+        }
+        if let rawName = directFolderName {
+            pendingNewFolderWorkItem?.cancel()
+            pendingNewFolderWorkItem = nil
+            let trimmed = rawName.trimmingCharacters(in: CharacterSet(charactersIn: ".?!,;\"'").union(.whitespacesAndNewlines))
+            if !trimmed.isEmpty {
+                guard let parent = currentURL else { return .handledAndCycle }
+                performOperation("Create folder", sources: [parent], revealResult: true, undoKind: .newFolder) {
+                    try FileActions.createFolder(in: $0, name: trimmed)
+                }
+                showVoiceFeedback("Created folder \"\(trimmed)\"")
+                return .handledAndCycle
+            }
+        }
+
+        // Standalone "new folder" / "create folder" / "make folder":
+        // Debounce by 0.6s so if the user is mid-sentence saying "create folder test", we don't prematurely open the dialog!
+        if lower == "new folder" || lower == "create folder" || lower == "make folder" {
+            pendingNewFolderWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.newFolder()
+                self.showVoiceFeedback("New Folder")
+                VoiceCommandManager.shared.cycleRecognitionTask()
+            }
+            pendingNewFolderWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: workItem)
+            return .handledKeepListening
+        }
+
+        if lower.starts(with: "rename to ") {
+            let rawName = String(originalText.dropFirst("rename to ".count))
+            let trimmed = rawName.trimmingCharacters(in: CharacterSet(charactersIn: ".?!,;\"'").union(.whitespacesAndNewlines))
+            if !trimmed.isEmpty, selectedURLs.count == 1 {
+                let source = selectedURLs[0]
+                performOperation("Rename", sources: [source], undoKind: .rename) {
+                    try FileActions.rename($0, to: trimmed)
+                }
+                showVoiceFeedback("Renamed to \"\(trimmed)\"")
+                return .handledAndCycle
+            }
+        }
+        if lower == "rename" || lower == "rename file" || lower == "rename selection" {
+            renameSelected()
+            showVoiceFeedback("Rename")
+            return .handledAndCycle
+        }
+        if lower == "move to trash" || lower == "trash" || lower == "delete" || lower == "delete selection" || lower.starts(with: "delete ") || lower.starts(with: "trash ") {
+            if let ordinalIndices = resolveOrdinalIndices(from: lower), !ordinalIndices.isEmpty {
+                view.window?.makeFirstResponder(table)
+                table.selectRowIndexes(IndexSet(ordinalIndices), byExtendingSelection: false)
+                if let first = ordinalIndices.first { table.scrollRowToVisible(first) }
+                updateInspector()
+            }
+            if !selectedURLs.isEmpty {
+                promptDeleteConfirmation(for: selectedURLs)
+                return .handledAndCycle
+            } else {
+                showVoiceFeedback("No file selected to delete")
+                return .handledAndCycle
+            }
+        }
+        // Copy file(s): "copy", "copy file", "copy selection", "copy <name>", "copy file <name>"
+        if lower == "copy" || lower == "copy file" || lower == "copy selection" || lower.starts(with: "copy ") {
+            view.window?.makeFirstResponder(table)
+            if let ordinalIndices = resolveOrdinalIndices(from: lower), !ordinalIndices.isEmpty {
+                table.selectRowIndexes(IndexSet(ordinalIndices), byExtendingSelection: false)
+                if let first = ordinalIndices.first { table.scrollRowToVisible(first) }
+                updateInspector()
+            } else {
+                var target: String? = nil
+                for prefix in ["copy file ", "copy "] {
+                    if lower.starts(with: prefix) {
+                        target = String(lower.dropFirst(prefix.count))
+                        break
+                    }
+                }
+                if let targetName = target {
+                    let trimmed = targetName.trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let index = findFileIndex(matching: trimmed) {
+                        table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+                        table.scrollRowToVisible(index)
+                        updateInspector()
+                    }
+                }
+            }
+            let urls = selectedURLs
+            if !urls.isEmpty {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects(urls.map { $0 as NSURL })
+                if urls.count == 1 {
+                    showVoiceFeedback("Copied \"\(urls[0].lastPathComponent)\"")
+                } else {
+                    showVoiceFeedback("Copied \(urls.count) item(s)")
+                }
+                return .handledAndCycle
+            } else {
+                showVoiceFeedback("No file selected to copy")
+                return .handledAndCycle
+            }
+        }
+
+        // Paste file(s): "paste", "paste file", "paste here", "paste selection"
+        if lower == "paste" || lower == "paste file" || lower == "paste here" || lower == "paste selection" {
+            guard let destination = currentURL else {
+                showVoiceFeedback("No destination folder")
+                return .handledAndCycle
+            }
+            let sources = clipboardURLs
+            if !sources.isEmpty {
+                performOperation("Paste", sources: sources, revealResult: true) { try FileActions.copy($0, into: destination) }
+                if sources.count == 1 {
+                    showVoiceFeedback("Pasted \"\(sources[0].lastPathComponent)\"")
+                } else {
+                    showVoiceFeedback("Pasted \(sources.count) item(s)")
+                }
+                return .handledAndCycle
+            } else {
+                showVoiceFeedback("Clipboard is empty")
+                return .handledAndCycle
+            }
+        }
+
+        if lower == "duplicate" || lower == "duplicate selection" {
+            if !selectedURLs.isEmpty {
+                view.window?.makeFirstResponder(table)
+                performOperation("Duplicate", sources: selectedURLs, revealResult: true) {
+                    try FileActions.copy($0, into: $0.deletingLastPathComponent())
+                }
+                showVoiceFeedback("Duplicated \(selectedURLs.count) item(s)")
+                return .handledAndCycle
+            }
+        }
+
+        if lower == "compress" || lower == "zip" || lower == "compress folder" || lower == "zip folder" || lower == "compress selection" || lower == "zip selection" {
+            if !selectedURLs.isEmpty {
+                view.window?.makeFirstResponder(table)
+                compressSelected(nil)
+                showVoiceFeedback("Compressing \(selectedURLs.count) item(s)")
+                return .handledAndCycle
+            } else {
+                showVoiceFeedback("No file or folder selected to compress")
+                return .handledAndCycle
+            }
+        }
+
+        // 5. View & Sorting
+        if lower == "show hidden files" || lower == "hide hidden files" || lower == "toggle hidden files" || lower == "hidden files" {
+            toggleHidden()
+            showVoiceFeedback(showHidden ? "Hidden files shown" : "Hidden files hidden")
+            return .handledAndCycle
+        }
+        if lower == "sort by name" {
+            sort = .name; ascending = true; table.sortDescriptors = [NSSortDescriptor(key: "name", ascending: true)]; refresh()
+            showVoiceFeedback("Sorted by name")
+            return .handledAndCycle
+        }
+        if lower == "sort by date" || lower == "sort by modified" {
+            sort = .modified; ascending = false; table.sortDescriptors = [NSSortDescriptor(key: "modified", ascending: false)]; refresh()
+            showVoiceFeedback("Sorted by date")
+            return .handledAndCycle
+        }
+        if lower == "sort by size" {
+            sort = .size; ascending = false; table.sortDescriptors = [NSSortDescriptor(key: "size", ascending: false)]; refresh()
+            showVoiceFeedback("Sorted by size")
+            return .handledAndCycle
+        }
+
+        // 6. Tabs & Window
+        if lower == "new tab" {
+            (NSApp.delegate as? AppDelegate)?.newTab(nil)
+            showVoiceFeedback("New Tab")
+            return .handledAndCycle
+        }
+        if lower == "next tab" {
+            view.window?.selectNextTab(nil)
+            showVoiceFeedback("Next Tab")
+            return .handledAndCycle
+        }
+        if lower == "previous tab" {
+            view.window?.selectPreviousTab(nil)
+            showVoiceFeedback("Previous Tab")
+            return .handledAndCycle
+        }
+        if lower == "close tab" {
+            view.window?.performClose(nil)
+            showVoiceFeedback("Closed Tab")
+            return .handledAndCycle
+        }
+
+        // 7. Dynamic Subfolder Opening (e.g. "open AndroidApp", "open Game", "open 3DModel")
+        if lower.hasPrefix("open ") || lower.hasPrefix("go to ") {
+            var target = lower
+            for prefix in ["open ", "go to "] {
+                if target.hasPrefix(prefix) {
+                    target = String(target.dropFirst(prefix.count))
+                    break
+                }
+            }
+            target = target.trimmingCharacters(in: .punctuationCharacters).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Check visible subfolders
+            if let index = findFileIndex(matching: target, onlyFolders: true) {
+                let entry = visibleEntries[index]
+                navigate(entry.url)
+                showVoiceFeedback("Opened \(entry.name)")
+                return .handledAndCycle
+            }
+        }
+
+        // 8. Help & Commands Reference
+        if lower == "help" || lower == "show commands" || lower == "voice commands" || lower == "command list" || lower == "commands" || lower == "what can i say" {
+            showVoiceCommandsReference()
+            showVoiceFeedback("Voice Commands Reference")
+            return .handledAndCycle
+        }
+
+        return .notHandled
+    }
     @objc func openSelected() {
         if view.window?.firstResponder === tree,
            let node = tree.item(atRow: tree.selectedRow) as? FolderNode, let url = node.url { navigate(url); return }
@@ -600,6 +2143,11 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         menuItem(menu, "Open WhatsApp", #selector(openWhatsApp(_:)))
         menuItem(menu, "Open Discord", #selector(openDiscord(_:)))
         menuItem(menu, "Rename…", #selector(renameSelected))
+        if selectedURLs.count == 1 {
+            menuItem(menu, "Compress “\(selectedURLs[0].lastPathComponent)”", #selector(compressSelected(_:)))
+        } else {
+            menuItem(menu, "Compress \(selectedURLs.count) Items", #selector(compressSelected(_:)))
+        }
         menuItem(menu, "Copy", #selector(copy(_:)))
         menuItem(menu, "Duplicate", #selector(duplicateSelected(_:)))
         menuItem(menu, "Copy Path", #selector(copyPath(_:)), object: selectedURLs)
@@ -616,6 +2164,7 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         guard let node = tree.item(atRow: row) as? FolderNode, let url = node.url else { return folderMenu() }
         let menu = NSMenu()
         menuItem(menu, "Open Folder", #selector(openSidebarFolder(_:)), object: url)
+        menuItem(menu, "Compress Folder", #selector(compressSidebarFolder(_:)), object: url)
         menuItem(menu, "Copy Path", #selector(copyPath(_:)), object: [url])
         menuItem(menu, "Reveal in Finder", #selector(revealInFinder(_:)), object: [url])
         return menu
@@ -768,6 +2317,72 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         }
     }
 
+    @objc func compressSelected(_ sender: Any?) {
+        guard !operationInProgress, view.window?.attachedSheet == nil,
+              view.window?.firstResponder === table, !selectedURLs.isEmpty else { return }
+        let sources = selectedURLs
+        guard let parent = currentURL else { return }
+
+        if sources.count == 1 {
+            let single = sources[0]
+            performOperation("Compress", sources: [single], revealResult: true) {
+                try FileActions.zip($0, into: parent)
+            }
+        } else {
+            operationInProgress = true
+            status.stringValue = "Compressing \(sources.count) items…"
+            let originalFolder = currentURL
+            Task {
+                let result = await Task.detached(priority: .userInitiated) { () -> Result<URL, Error> in
+                    Result { try FileActions.zip(sources, into: parent) }
+                }.value
+                self.operationInProgress = false
+                switch result {
+                case .success(let zipURL):
+                    if self.currentURL == originalFolder, let originalFolder {
+                        self.navigate(originalFolder, addHistory: false, selecting: zipURL)
+                    }
+                    self.status.stringValue = "Created \(zipURL.lastPathComponent)"
+                case .failure(let error):
+                    if let window = self.view.window {
+                        let alert = NSAlert()
+                        alert.messageText = "Compress failed"
+                        alert.informativeText = error.localizedDescription
+                        alert.beginSheetModal(for: window, completionHandler: nil)
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func compressSidebarFolder(_ sender: NSMenuItem) {
+        guard let url = sender.representedObject as? URL, !operationInProgress else { return }
+        let parent = url.deletingLastPathComponent()
+        let originalFolder = currentURL
+        operationInProgress = true
+        status.stringValue = "Compressing \(url.lastPathComponent)…"
+        Task {
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<URL, Error> in
+                Result { try FileActions.zip(url, into: parent) }
+            }.value
+            self.operationInProgress = false
+            switch result {
+            case .success(let zipURL):
+                if self.currentURL == originalFolder, let originalFolder {
+                    self.navigate(originalFolder, addHistory: false, selecting: zipURL)
+                }
+                self.status.stringValue = "Created \(zipURL.lastPathComponent)"
+            case .failure(let error):
+                if let window = self.view.window {
+                    let alert = NSAlert()
+                    alert.messageText = "Compress failed"
+                    alert.informativeText = error.localizedDescription
+                    alert.beginSheetModal(for: window, completionHandler: nil)
+                }
+            }
+        }
+    }
+
     @objc func moveHere(_ sender: Any?) {
         guard let destination = currentURL else { return }
         moveItems(clipboardURLs, into: destination, clipboardVersion: NSPasteboard.general.changeCount)
@@ -792,7 +2407,9 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
             let selectedPolicy = policy
             self.performOperation("Move", sources: sources, revealResult: true, undoKind: .move, completion: { [weak self] moved in
                 guard !moved.isEmpty else { return }
-                self?.onMovedFiles?(moved.map { $0.deletingLastPathComponent() } + [destination])
+                let affectedFolders = moved.map { $0.deletingLastPathComponent() } + [destination]
+                self?.secondaryPane?.refreshAfterMove(in: affectedFolders)
+                self?.onMovedFiles?(affectedFolders)
                 if let clipboardVersion, NSPasteboard.general.changeCount == clipboardVersion {
                     let paths = Set(moved.map { $0.path })
                     let remaining = sources.filter { !paths.contains($0.path) }
@@ -859,7 +2476,11 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         alert.addButton(withTitle: accept); alert.addButton(withTitle: "Cancel")
         let input = NSTextField(string: initial); input.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
         alert.accessoryView = input; alert.window.initialFirstResponder = input
-        alert.beginSheetModal(for: window) { response in
+        activeNameAlert = (alert, input, completion)
+        VoiceCommandManager.shared.cycleRecognitionTask()
+        alert.beginSheetModal(for: window) { [weak self] response in
+            self?.activeNameAlert = nil
+            VoiceCommandManager.shared.cycleRecognitionTask()
             if response == .alertFirstButtonReturn { completion(input.stringValue) }
         }
         input.selectText(nil)
@@ -880,9 +2501,52 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
             self?.performOperation("Rename", sources: [source], undoKind: .rename) { try FileActions.rename($0, to: name) }
         }
     }
+    private func promptDeleteConfirmation(for urls: [URL]) {
+        guard let window = view.window, window.attachedSheet == nil, !operationInProgress else { return }
+        let alert = NSAlert()
+        if urls.count == 1 {
+            let name = urls[0].lastPathComponent
+            alert.messageText = "Move \"\(name)\" to Trash?"
+            alert.informativeText = "Are you sure you want to delete this file? (Say \"confirm\" or \"cancel\")"
+        } else {
+            alert.messageText = "Move \(urls.count) items to Trash?"
+            alert.informativeText = "Are you sure you want to delete these \(urls.count) items? (Say \"confirm\" or \"cancel\")"
+        }
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        alert.alertStyle = .warning
+
+        activeConfirmAlert = (
+            alert: alert,
+            onConfirm: { [weak self] in
+                guard let self = self else { return }
+                self.performOperation("Move to Trash", sources: urls, playTrashSound: true, undoKind: .trash) { try FileUndo.trash($0) }
+                self.showVoiceFeedback("Moved to Trash")
+            },
+            onCancel: { [weak self] in
+                self?.showVoiceFeedback("Cancelled")
+            }
+        )
+
+        VoiceCommandManager.shared.cycleRecognitionTask()
+        alert.beginSheetModal(for: window) { [weak self] response in
+
+            guard let self = self else { return }
+            let confirmHandler = self.activeConfirmAlert?.onConfirm
+            let cancelHandler = self.activeConfirmAlert?.onCancel
+            self.activeConfirmAlert = nil
+            VoiceCommandManager.shared.cycleRecognitionTask()
+            if response == .alertFirstButtonReturn {
+                confirmHandler?()
+            } else {
+                cancelHandler?()
+            }
+        }
+    }
+
     @objc func trashSelected() {
         guard view.window?.firstResponder === table, !selectedURLs.isEmpty else { return }
-        performOperation("Move to Trash", sources: selectedURLs, playTrashSound: true, undoKind: .trash) { try FileUndo.trash($0) }
+        promptDeleteConfirmation(for: selectedURLs)
     }
     private func performOperation(_ title: String, sources: [URL], revealResult: Bool = false, playTrashSound: Bool = false, undoKind: FileUndo.Kind? = nil, completion: (([URL]) -> Void)? = nil, action: @escaping @Sendable (URL) throws -> URL) {
         guard !operationInProgress else { return }
@@ -949,7 +2613,9 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
             self.operationInProgress = false
             if self.currentURL == folder, let folder { self.navigate(folder, addHistory: false, selecting: restored) }
             if batch.title == "Move" {
-                self.onMovedFiles?(batch.records.flatMap { $0.affectedFolders })
+                let affectedFolders = batch.records.flatMap { $0.affectedFolders }
+                self.secondaryPane?.refreshAfterMove(in: affectedFolders)
+                self.onMovedFiles?(affectedFolders)
             }
             if !failures.isEmpty, let window = self.view.window {
                 let alert = NSAlert(); alert.messageText = "Undo \(batch.title): \(failures.count) of \(batch.records.count) items could not be undone"
@@ -970,6 +2636,16 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         if action == #selector(paste(_:)) { return available && currentURL != nil && !clipboardURLs.isEmpty }
         if action == #selector(moveHere(_:)) { return available && currentURL != nil && !clipboardURLs.isEmpty }
         if action == #selector(renameSelected) { return available && view.window?.firstResponder === table && selectedURLs.count == 1 }
+        if action == #selector(compressSelected(_:)) {
+            if selectedURLs.count == 1 {
+                menuItem.title = "Compress “\(selectedURLs[0].lastPathComponent)”"
+            } else if selectedURLs.count > 1 {
+                menuItem.title = "Compress \(selectedURLs.count) Items"
+            } else {
+                menuItem.title = "Compress"
+            }
+            return available && view.window?.firstResponder === table && !selectedURLs.isEmpty
+        }
         if action == #selector(trashSelected) { return available && view.window?.firstResponder === table && !selectedURLs.isEmpty }
         if action == #selector(duplicateSelected(_:)) { return available && view.window?.firstResponder === table && !selectedURLs.isEmpty }
         if action == #selector(copy(_:)) { return !copyURLs.isEmpty }
@@ -1077,22 +2753,340 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
     }
 }
 
+struct VoiceCommandItem {
+    let category: String
+    let command: String
+    let description: String
+    let example: String
+}
+
 @MainActor
-private final class BrowserWindow: NSWindow {
+final class VoiceCommandsWindowController: NSWindowController, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    static let shared = VoiceCommandsWindowController()
+
+    private let searchField = NSSearchField()
+    private let countLabel = NSTextField(labelWithString: "")
+    private let tableView = NSTableView()
+    private let allCommands: [VoiceCommandItem] = [
+        // Navigation & History
+        VoiceCommandItem(category: "Navigation", command: "open <folder>", description: "Opens any visible subfolder or sidebar folder", example: "open my projects, open downloads, open desktop"),
+        VoiceCommandItem(category: "Navigation", command: "go to <folder>", description: "Alternative to open", example: "go to pictures, go to documents"),
+        VoiceCommandItem(category: "Navigation", command: "go back / back", description: "Navigates back in folder history", example: "go back"),
+        VoiceCommandItem(category: "Navigation", command: "go forward / forward", description: "Navigates forward in folder history", example: "go forward"),
+        VoiceCommandItem(category: "Navigation", command: "go up / enclosing folder", description: "Navigates to the parent directory", example: "go up, enclosing folder"),
+        VoiceCommandItem(category: "Navigation", command: "refresh / reload", description: "Reloads current folder contents", example: "refresh"),
+
+        // Folder & File Creation
+        VoiceCommandItem(category: "Folder Creation", command: "create folder <name>", description: "Directly creates a folder with the spoken name (no dialog)", example: "create folder Test, create folder Projects"),
+        VoiceCommandItem(category: "Folder Creation", command: "new folder <name>", description: "Directly creates a folder with the spoken name", example: "new folder Photos, new folder Invoices"),
+        VoiceCommandItem(category: "Folder Creation", command: "make folder <name>", description: "Directly creates a folder with the spoken name", example: "make folder Assets"),
+        VoiceCommandItem(category: "Folder Creation", command: "new folder / create folder", description: "Opens the New Folder dialog with a default name", example: "new folder"),
+
+        // Dialog & Dictation
+        VoiceCommandItem(category: "Dialog & Dictation", command: "<speak any name>", description: "When New Folder or Rename prompt is open, dictates name directly", example: "Test, Client Reports 2026"),
+        VoiceCommandItem(category: "Dialog & Dictation", command: "name it <name> / call it <name>", description: "Sets the name in the active dialog", example: "name it Final Draft"),
+        VoiceCommandItem(category: "Dialog & Dictation", command: "create / confirm / save", description: "Confirms and creates/renames in the dialog", example: "create, confirm"),
+        VoiceCommandItem(category: "Dialog & Dictation", command: "cancel / close / dismiss", description: "Cancels and dismisses the active dialog", example: "cancel"),
+
+        // File Actions & Selection
+        VoiceCommandItem(category: "File Actions", command: "select this", description: "Selects the file at the gaze marker or pointer", example: "select this file"),
+        VoiceCommandItem(category: "File Actions", command: "select <name>", description: "Selects matching file or folder on screen", example: "select package swift, select readme"),
+        VoiceCommandItem(category: "File Actions", command: "select <name1> and <name2>", description: "Selects multiple specific files at once", example: "select package swift and readme"),
+        VoiceCommandItem(category: "File Actions", command: "also select <name> / add <name>", description: "Adds another file to the existing selection", example: "also select main swift, add notes"),
+        VoiceCommandItem(category: "File Actions", command: "select all <type>", description: "Selects all files of a specific type or extension", example: "select all swift, select all png, select all folders"),
+        VoiceCommandItem(category: "File Actions", command: "select all", description: "Selects all items in current view", example: "select all"),
+        VoiceCommandItem(category: "File Actions", command: "deselect <name>", description: "Removes a specific file from the selection", example: "deselect readme"),
+        VoiceCommandItem(category: "File Actions", command: "deselect / clear selection", description: "Clears current selection", example: "deselect"),
+        VoiceCommandItem(category: "File Actions", command: "open / open selection", description: "Opens selected file(s) with default application", example: "open, open selection"),
+        VoiceCommandItem(category: "File Actions", command: "preview / quick look", description: "Opens Quick Look preview for selected item", example: "preview, quick look"),
+        VoiceCommandItem(category: "File Actions", command: "close preview", description: "Closes the Quick Look preview panel", example: "close preview"),
+        VoiceCommandItem(category: "File Actions", command: "rename to <name>", description: "Directly renames the selected item", example: "rename to Final Draft"),
+        VoiceCommandItem(category: "File Actions", command: "rename / rename file", description: "Opens the rename dialog for the selected item", example: "rename"),
+        VoiceCommandItem(category: "File Actions", command: "copy / copy file <name>", description: "Copies selected or specified file to clipboard", example: "copy file image_1234m, copy selection, copy first file"),
+        VoiceCommandItem(category: "File Actions", command: "paste / paste file", description: "Pastes latest file(s) from clipboard into current folder", example: "paste file, paste, paste here"),
+        VoiceCommandItem(category: "File Actions", command: "duplicate", description: "Duplicates the selected file or folder", example: "duplicate"),
+        VoiceCommandItem(category: "File Actions", command: "compress / zip", description: "Compresses selected folder(s) or file(s) into a zip archive", example: "compress, zip, compress folder, zip folder"),
+        VoiceCommandItem(category: "File Actions", command: "move to trash / delete", description: "Moves selected items to Trash (supports ⌘Z Undo)", example: "move to trash, delete"),
+
+        // Search & Filter
+        VoiceCommandItem(category: "Search & Filter", command: "search <query> / filter <query>", description: "Filters current folder items in real time", example: "search swift, filter png"),
+        VoiceCommandItem(category: "Search & Filter", command: "clear filter / show all", description: "Clears active search filter and shows all items", example: "clear filter, show all"),
+
+        // View & Sorting
+        VoiceCommandItem(category: "View & Sorting", command: "sort by name", description: "Sorts items alphabetically by name", example: "sort by name"),
+        VoiceCommandItem(category: "View & Sorting", command: "sort by date", description: "Sorts items by modification date", example: "sort by date"),
+        VoiceCommandItem(category: "View & Sorting", command: "sort by size", description: "Sorts items by file size", example: "sort by size"),
+        VoiceCommandItem(category: "View & Sorting", command: "toggle hidden files", description: "Shows or hides dotfiles and hidden system files", example: "toggle hidden files, show hidden files"),
+
+        // Tabs
+        VoiceCommandItem(category: "Tabs", command: "new tab", description: "Opens a new tab at current location", example: "new tab"),
+        VoiceCommandItem(category: "Tabs", command: "next tab", description: "Switches to the next open tab", example: "next tab"),
+        VoiceCommandItem(category: "Tabs", command: "previous tab", description: "Switches to the previous open tab", example: "previous tab"),
+        VoiceCommandItem(category: "Tabs", command: "close tab", description: "Closes the current tab", example: "close tab"),
+
+        // Dialog & Dictation (New Folder / Rename)
+        VoiceCommandItem(category: "Dialog & Dictation", command: "cancel / escape / dismiss", description: "Cancels and closes the name dialog", example: "cancel, escape, dismiss"),
+        VoiceCommandItem(category: "Dialog & Dictation", command: "create / confirm / done / save", description: "Confirms the entered name and creates/renames", example: "create, confirm, done"),
+        VoiceCommandItem(category: "Dialog & Dictation", command: "clear / clear name", description: "Clears the text in the name input field", example: "clear, clear name"),
+        VoiceCommandItem(category: "Dialog & Dictation", command: "<speak name>", description: "Dictates the folder/file name directly into the field", example: "My Project, Photos 2026"),
+
+        // Help
+        VoiceCommandItem(category: "Help", command: "help / show commands", description: "Opens this Voice Commands Reference window", example: "help, show commands, what can i say")
+    ]
+    private var filteredCommands: [VoiceCommandItem] = []
+
+    init() {
+        let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 560),
+                           styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                           backing: .buffered,
+                           defer: false)
+        win.title = "Voice Commands Reference"
+        win.minSize = NSSize(width: 600, height: 400)
+        win.isReleasedWhenClosed = false
+        super.init(window: win)
+        filteredCommands = allCommands
+        buildUI()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func show() {
+        searchField.stringValue = ""
+        applyFilter()
+        window?.center()
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func buildUI() {
+        guard let win = window, let contentView = win.contentView else { return }
+
+        let topBar = Surface(Theme.chrome)
+        topBar.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(topBar)
+
+        searchField.placeholderString = "Search commands (e.g. folder, trash, sort, tab)..."
+        searchField.delegate = self
+        searchField.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(searchField)
+
+        countLabel.font = .systemFont(ofSize: 12)
+        countLabel.textColor = Theme.secondary
+        countLabel.translatesAutoresizingMaskIntoConstraints = false
+        topBar.addSubview(countLabel)
+
+        let scroll = NSScrollView()
+        scroll.documentView = tableView
+        scroll.hasVerticalScroller = true
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(scroll)
+
+        let bottomBar = Surface(Theme.chrome)
+        bottomBar.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(bottomBar)
+
+        let tipLabel = NSTextField(labelWithString: "💡 Tip: Click 🎙️ in toolbar or speak any command while listening is active.")
+        tipLabel.font = .systemFont(ofSize: 11)
+        tipLabel.textColor = Theme.secondary
+        tipLabel.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.addSubview(tipLabel)
+
+        let closeBtn = NSButton(title: "Done", target: self, action: #selector(closeWindow))
+        closeBtn.bezelStyle = .rounded
+        closeBtn.keyEquivalent = "\r"
+        closeBtn.translatesAutoresizingMaskIntoConstraints = false
+        bottomBar.addSubview(closeBtn)
+
+        NSLayoutConstraint.activate([
+            topBar.topAnchor.constraint(equalTo: contentView.topAnchor),
+            topBar.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            topBar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            topBar.heightAnchor.constraint(equalToConstant: 52),
+
+            searchField.leadingAnchor.constraint(equalTo: topBar.leadingAnchor, constant: 18),
+            searchField.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+            searchField.widthAnchor.constraint(equalToConstant: 340),
+
+            countLabel.trailingAnchor.constraint(equalTo: topBar.trailingAnchor, constant: -18),
+            countLabel.centerYAnchor.constraint(equalTo: topBar.centerYAnchor),
+
+            scroll.topAnchor.constraint(equalTo: topBar.bottomAnchor),
+            scroll.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+
+            bottomBar.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
+            bottomBar.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
+            bottomBar.heightAnchor.constraint(equalToConstant: 44),
+
+            tipLabel.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 18),
+            tipLabel.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor),
+
+            closeBtn.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -18),
+            closeBtn.centerYAnchor.constraint(equalTo: bottomBar.centerYAnchor)
+        ])
+
+        let colCategory = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("category"))
+        colCategory.title = "Category"
+        colCategory.width = 120
+
+        let colCommand = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("command"))
+        colCommand.title = "Voice Command & Example"
+        colCommand.width = 340
+
+        let colDesc = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("description"))
+        colDesc.title = "Action / Description"
+        colDesc.width = 240
+
+        tableView.addTableColumn(colCategory)
+        tableView.addTableColumn(colCommand)
+        tableView.addTableColumn(colDesc)
+        tableView.rowHeight = 44
+        tableView.usesAlternatingRowBackgroundColors = true
+        tableView.dataSource = self
+        tableView.delegate = self
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        filteredCommands.count
+    }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard filteredCommands.indices.contains(row) else { return nil }
+        let item = filteredCommands[row]
+        let key = tableColumn?.identifier.rawValue ?? "command"
+        let cell = NSTableCellView()
+
+        if key == "category" {
+            let badge = NSTextField(labelWithString: item.category)
+            badge.font = .boldSystemFont(ofSize: 11)
+            badge.textColor = Theme.secondary
+            badge.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(badge)
+            NSLayoutConstraint.activate([
+                badge.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+                badge.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            ])
+        } else if key == "command" {
+            let cmdLabel = NSTextField(labelWithString: item.command)
+            cmdLabel.font = .monospacedSystemFont(ofSize: 12, weight: .semibold)
+            cmdLabel.textColor = NSColor.labelColor
+            cmdLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            let exLabel = NSTextField(labelWithString: "e.g. \(item.example)")
+            exLabel.font = .systemFont(ofSize: 11)
+            exLabel.textColor = Theme.secondary
+            exLabel.translatesAutoresizingMaskIntoConstraints = false
+
+            let stack = NSStackView(views: [cmdLabel, exLabel])
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 2
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+                stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
+                stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            ])
+        } else if key == "description" {
+            let descLabel = NSTextField(labelWithString: item.description)
+            descLabel.font = .systemFont(ofSize: 12)
+            descLabel.textColor = NSColor.labelColor
+            descLabel.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(descLabel)
+            NSLayoutConstraint.activate([
+                descLabel.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 6),
+                descLabel.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -6),
+                descLabel.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            ])
+        }
+        return cell
+    }
+
+    func controlTextDidChange(_ obj: Notification) {
+        applyFilter()
+    }
+
+    private func applyFilter() {
+        let q = searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if q.isEmpty {
+            filteredCommands = allCommands
+        } else {
+            filteredCommands = allCommands.filter {
+                $0.command.lowercased().contains(q) ||
+                $0.description.lowercased().contains(q) ||
+                $0.category.lowercased().contains(q) ||
+                $0.example.lowercased().contains(q)
+            }
+        }
+        countLabel.stringValue = "\(filteredCommands.count) command\(filteredCommands.count == 1 ? "" : "s")"
+        tableView.reloadData()
+    }
+
+    @objc private func closeWindow() {
+        window?.orderOut(nil)
+    }
+}
+
+@MainActor
+final class BrowserWindow: NSWindow {
     override func newWindowForTab(_ sender: Any?) {
         (NSApp.delegate as? AppDelegate)?.newTab(sender)
     }
 }
 
 @MainActor
-private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var windows: [BrowserWindow] = []
     private var restoringSession = false
     private var terminating = false
     private var readyForExternalOpen = false
     private var pendingExternalOpens: [(urls: [URL], reveal: Bool)] = []
     private var changingDefaultViewer = false
-    private var activeWindow: BrowserWindow? { (NSApp.mainWindow as? BrowserWindow) ?? windows.first }
+    var activeWindow: BrowserWindow? { (NSApp.mainWindow as? BrowserWindow) ?? windows.first }
+
+    func openBetterFinderFolder(fromVoice: Bool = true) {
+        let betterFinderURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("MyProjects/BetterFinder")
+        navigateToFolder(betterFinderURL, feedback: "Opened BetterFinder", fromVoice: fromVoice)
+    }
+
+    func openProjectsFolder(fromVoice: Bool = true) {
+        let projectsURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("MyProjects")
+        navigateToFolder(projectsURL, feedback: "Opened MyProjects", fromVoice: fromVoice)
+    }
+
+    func navigateToFolder(_ url: URL, feedback: String, fromVoice: Bool) {
+        if let activeWindow, let explorer = activeWindow.contentViewController as? ExplorerController {
+            explorer.openFolder(url)
+            if fromVoice {
+                NotificationCenter.default.post(name: .voiceFeedback, object: "Heard command → \(feedback)")
+            }
+        } else {
+            _ = makeWindow(at: url)
+            if fromVoice {
+                NotificationCenter.default.post(name: .voiceFeedback, object: "Heard command → \(feedback)")
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func openProjectsMenuAction(_ sender: Any?) {
+        openProjectsFolder(fromVoice: false)
+    }
+
+    @objc func toggleVoiceCommandsAction(_ sender: Any?) {
+        VoiceCommandManager.shared.toggle(window: activeWindow)
+    }
+
+    @objc func showVoiceCommandsAction(_ sender: Any?) {
+        VoiceCommandsWindowController.shared.show()
+    }
+
+    @objc private func toggleSplitViewAction(_ sender: Any?) {
+        (activeWindow?.contentViewController as? ExplorerController)?.toggleSplitView()
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(handleRevealEvent(_:withReplyEvent:)),
             forEventClass: AEEventClass(kAEMiscStandards), andEventID: AEEventID(kAEMakeObjectsVisible))
@@ -1128,10 +3122,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         add(fileMenu, "Open Discord", #selector(ExplorerController.openDiscord(_:)), "")
         add(fileMenu, "Choose Folder…", #selector(ExplorerController.chooseFolder), "")
         add(fileMenu, "Rename…", #selector(ExplorerController.renameSelected), "")
+        add(fileMenu, "Compress", #selector(ExplorerController.compressSelected(_:)), "")
         add(fileMenu, "Duplicate", #selector(ExplorerController.duplicateSelected(_:)), "d")
         add(fileMenu, "Move to Trash", #selector(ExplorerController.trashSelected), String(UnicodeScalar(NSBackspaceCharacter)!))
         fileMenu.addItem(withTitle: "Close Tab", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         add(viewMenu, "Refresh", #selector(ExplorerController.refresh), "r")
+        let splitItem = viewMenu.addItem(withTitle: "Show or Hide Second Pane", action: #selector(toggleSplitViewAction(_:)), keyEquivalent: "\\")
+        splitItem.target = self
         add(viewMenu, "Show / Hide Hidden Files", #selector(ExplorerController.toggleHidden), ".", modifiers: [.command, .shift])
         add(viewMenu, "Filter This Folder", #selector(ExplorerController.focusFilter), "f")
         add(goMenu, "Back", #selector(ExplorerController.goBack), "[")
@@ -1140,6 +3137,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         add(goMenu, "Go to Folder…", #selector(ExplorerController.focusPath), "g", modifiers: [.command, .shift])
         add(goMenu, "Enclosing Folder", #selector(ExplorerController.goUp), String(UnicodeScalar(NSUpArrowFunctionKey)!))
         add(goMenu, "Open Selection", #selector(ExplorerController.openSelected), String(UnicodeScalar(NSDownArrowFunctionKey)!))
+        let projectsItem = goMenu.addItem(withTitle: "My Projects", action: #selector(openProjectsMenuAction(_:)), keyEquivalent: "p")
+        projectsItem.keyEquivalentModifierMask = [.command, .shift]
+        projectsItem.target = self
+        let voiceItem = goMenu.addItem(withTitle: "Voice Navigation", action: #selector(toggleVoiceCommandsAction(_:)), keyEquivalent: "")
+        voiceItem.target = self
+        let cmdRefGo = goMenu.addItem(withTitle: "Voice Commands Reference…", action: #selector(showVoiceCommandsAction(_:)), keyEquivalent: "/")
+        cmdRefGo.target = self
         add(goMenu, "Next Tab", #selector(NSWindow.selectNextTab(_:)), "\t", modifiers: [.control])
         add(goMenu, "Previous Tab", #selector(NSWindow.selectPreviousTab(_:)), "\t", modifiers: [.control, .shift])
         // Standard edit commands are needed for the path and filter text fields.
@@ -1151,8 +3155,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
             editMenu.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
         }
+        let helpMenu = NSMenu(title: "Help"), helpItem = NSMenuItem(title: "Help", action: nil, keyEquivalent: "")
+        helpItem.submenu = helpMenu; menu.addItem(helpItem)
+        let cmdRefHelp = helpMenu.addItem(withTitle: "Voice Commands Reference…", action: #selector(showVoiceCommandsAction(_:)), keyEquivalent: "/")
+        cmdRefHelp.target = self
         NSApp.mainMenu = menu
         restoreTabs()
+        VoiceCommandManager.shared.requestPermissionAndStart(window: activeWindow)
         readyForExternalOpen = true
         let queued = pendingExternalOpens; pendingExternalOpens.removeAll()
         for request in queued { openExternal(request.urls, reveal: request.reveal) }
