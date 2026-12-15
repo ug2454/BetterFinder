@@ -33,7 +33,7 @@ public enum DirectoryReader {
 
     public static func sorted(_ entries: [FileEntry], by key: FileSort, ascending: Bool, folderSizes: [URL: Int64] = [:]) -> [FileEntry] {
         entries.sorted { a, b in
-            if a.canBrowse != b.canBrowse { return a.canBrowse }
+            if a.canBrowse != b.canBrowse { return !a.canBrowse }
             let comparison: ComparisonResult
             switch key {
             case .name: comparison = a.name.localizedStandardCompare(b.name)

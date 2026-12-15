@@ -15,6 +15,9 @@
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
-<key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>BetterFinder uses the microphone to listen for voice commands such as opening folders.</string>
+<key>NSCameraUsageDescription</key><string>BetterFinder uses the camera to estimate which file you are looking at when eye tracking is enabled.</string>
+<key>NSSpeechRecognitionUsageDescription</key><string>BetterFinder uses speech recognition to navigate folders with voice commands.</string>
+<key>NSAppleMusicUsageDescription</key><string>BetterFinder accesses your Music folder to display its contents.</string>
 <key>NSPrincipalClass</key><string>NSApplication</string>
 </dict></plist>
