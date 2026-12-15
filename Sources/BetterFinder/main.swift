@@ -1,6 +1,7 @@
 import AppKit
 import Quartz
 import Carbon
+import UniformTypeIdentifiers
 import DirectoryCore
 import Speech
 import AVFoundation
@@ -485,6 +486,7 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
     private let inspectorType = label("", size: 12, secondary: true)
     private let inspectorDetails = label("", size: 12, secondary: true)
     private let openButton = NSButton(title: "Open", target: nil, action: nil)
+    private let openWithButton = NSPopUpButton(frame: .zero, pullsDown: true)
     private let shareButton = NSButton(title: "Share…", target: nil, action: nil)
     private var sharingPicker: NSSharingServicePicker?
     private var backButton: NSButton!
@@ -729,6 +731,11 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         inspectorDetails.maximumNumberOfLines = 0; inspectorDetails.lineBreakMode = .byWordWrapping
         openButton.target = self; openButton.action = #selector(openSelected); openButton.bezelStyle = .rounded
         openButton.isEnabled = false
+        openWithButton.menu = makeOpenWithMenu(popup: true)
+        openWithButton.toolTip = "Choose an application to open the selected items"
+        openWithButton.isEnabled = false
+        let openActions = NSStackView(views: [openButton, openWithButton])
+        openActions.orientation = .vertical; openActions.alignment = .leading; openActions.spacing = 8
         shareButton.target = self; shareButton.action = #selector(shareSelected(_:)); shareButton.bezelStyle = .rounded
         shareButton.image = NSImage(systemSymbolName: "square.and.arrow.up", accessibilityDescription: "Share selected files")
         shareButton.imagePosition = .imageLeading; shareButton.isEnabled = false
@@ -738,7 +745,7 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         let sharingActions = NSStackView(views: [shareButton, openApp])
         sharingActions.orientation = .horizontal; sharingActions.spacing = 8
         let details = NSStackView(views: [previewIcon, inspectorName, inspectorType,
-            label("FILE DETAILS", size: 10, bold: true, secondary: true), inspectorDetails, openButton, sharingActions])
+            label("FILE DETAILS", size: 10, bold: true, secondary: true), inspectorDetails, openActions, sharingActions])
         details.orientation = .vertical; details.alignment = .leading; details.spacing = 22
         details.translatesAutoresizingMaskIntoConstraints = false; inspector.addSubview(details)
         let detailsTrailing = details.trailingAnchor.constraint(equalTo: inspector.trailingAnchor, constant: -24)
@@ -2136,6 +2143,8 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         guard !selectedURLs.isEmpty else { return folderMenu() }
         let menu = NSMenu()
         menuItem(menu, "Open", #selector(openSelected))
+        let openWithItem = NSMenuItem(title: "Open With", action: nil, keyEquivalent: "")
+        openWithItem.submenu = makeOpenWithMenu(); menu.addItem(openWithItem)
         menuItem(menu, "Quick Look", #selector(toggleQuickLook))
         menuItem(menu, "Share…", #selector(shareSelected(_:)))
         let chatsItem = NSMenuItem(title: "Saved Chats", action: nil, keyEquivalent: "")
@@ -2185,12 +2194,111 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
     private func storeChats(_ chats: [SavedChat]) throws {
         UserDefaults.standard.set(try JSONEncoder().encode(chats), forKey: "sharing.savedChats")
     }
+    private struct OpenWithRequest {
+        let urls: [URL]
+        let appURL: URL
+        let appName: String
+    }
+    private func makeOpenWithMenu(popup: Bool = false) -> NSMenu {
+        let menu = NSMenu(title: popup ? "Open With Popup" : "Open With")
+        menu.delegate = self
+        if popup { menu.addItem(withTitle: "Open With", action: nil, keyEquivalent: "") }
+        return menu
+    }
+    private func appDisplayName(for appURL: URL) -> String {
+        let displayName = FileManager.default.displayName(atPath: appURL.path)
+        if displayName.hasSuffix(".app") { return String(displayName.dropLast(4)) }
+        return displayName.isEmpty ? appURL.deletingPathExtension().lastPathComponent : displayName
+    }
+    private func openWithApps(for urls: [URL]) -> [OpenWithApp] {
+        let candidates = urls.map { NSWorkspace.shared.urlsForApplications(toOpen: $0) }
+        let defaults = urls.map { NSWorkspace.shared.urlForApplication(toOpen: $0) }
+        return OpenWith.orderedApps(
+            candidatesByFile: candidates,
+            defaultAppByFile: defaults,
+            nameForApp: { appDisplayName(for: $0) },
+            versionForApp: { Bundle(url: $0)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String }
+        )
+    }
+    func populateOpenWithMenu(_ menu: NSMenu, popup: Bool = false) {
+        menu.removeAllItems()
+        if popup { menu.addItem(withTitle: "Open With", action: nil, keyEquivalent: "") }
+        let urls = selectedURLs
+        guard !urls.isEmpty else {
+            let empty = menu.addItem(withTitle: "No selection", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            return
+        }
+        let apps = openWithApps(for: urls)
+        if apps.isEmpty {
+            let empty = menu.addItem(withTitle: "No compatible apps found", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+        } else {
+            for (index, app) in apps.enumerated() {
+                let item = menu.addItem(withTitle: app.displayTitle, action: #selector(openSelectedWithApp(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = OpenWithRequest(urls: urls, appURL: app.url, appName: app.name)
+                if let icon = NSWorkspace.shared.icon(forFile: app.url.path).copy() as? NSImage {
+                    icon.size = NSSize(width: 16, height: 16)
+                    item.image = icon
+                }
+                if app.isDefault && index == 0 && apps.count > 1 {
+                    menu.addItem(.separator())
+                }
+            }
+        }
+        menu.addItem(.separator())
+        menuItem(menu, "Other…", #selector(chooseAppToOpenSelected(_:)), object: urls)
+    }
+    @objc private func openSelectedWithApp(_ sender: NSMenuItem) {
+        guard let request = sender.representedObject as? OpenWithRequest else { return }
+        openURLs(request.urls, withAppAt: request.appURL, appName: request.appName)
+    }
+    @objc private func chooseAppToOpenSelected(_ sender: NSMenuItem) {
+        let urls = (sender.representedObject as? [URL]) ?? selectedURLs
+        guard !urls.isEmpty, let window = view.window, window.attachedSheet == nil else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Choose Application"
+        panel.prompt = "Open"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.application]
+        panel.beginSheetModal(for: window) { [weak self] result in
+            guard result == .OK, let appURL = panel.url, let self else { return }
+            self.openURLs(urls, withAppAt: appURL, appName: self.appDisplayName(for: appURL))
+        }
+    }
+    private func openURLs(_ urls: [URL], withAppAt appURL: URL, appName: String) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: configuration) { [weak self] _, error in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let error {
+                    self.status.stringValue = "Couldn’t open with \(appName)"
+                    guard let window = self.view.window, window.attachedSheet == nil else { return }
+                    let alert = NSAlert()
+                    alert.messageText = "Couldn’t open with \(appName)"
+                    alert.informativeText = error.localizedDescription
+                    alert.beginSheetModal(for: window, completionHandler: nil)
+                } else {
+                    let target = urls.count == 1 ? urls[0].lastPathComponent : "\(urls.count) items"
+                    self.status.stringValue = "Opened \(target) with \(appName)"
+                }
+            }
+        }
+    }
     private func makeSavedChatsMenu(popup: Bool = false) -> NSMenu {
         let menu = NSMenu(title: popup ? "Saved Chats Popup" : "Saved Chats")
         menu.delegate = self; menuNeedsUpdate(menu)
         return menu
     }
     func menuNeedsUpdate(_ menu: NSMenu) {
+        if menu.title == "Open With" || menu.title == "Open With Popup" {
+            populateOpenWithMenu(menu, popup: menu.title == "Open With Popup")
+            return
+        }
         guard menu.title == "Saved Chats" || menu.title == "Saved Chats Popup" else { return }
         menu.removeAllItems()
         if menu.title == "Saved Chats Popup" { menu.addItem(withTitle: "Saved Chats", action: nil, keyEquivalent: "") }
@@ -2650,6 +2758,9 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         if action == #selector(duplicateSelected(_:)) { return available && view.window?.firstResponder === table && !selectedURLs.isEmpty }
         if action == #selector(copy(_:)) { return !copyURLs.isEmpty }
         if action == #selector(toggleQuickLook) { return view.window?.attachedSheet == nil && !selectedURLs.isEmpty }
+        if action == #selector(openSelectedWithApp(_:)) || action == #selector(chooseAppToOpenSelected(_:)) {
+            return available && !selectedURLs.isEmpty
+        }
         if action == #selector(openSelected) {
             if view.window?.firstResponder === tree { return (tree.item(atRow: tree.selectedRow) as? FolderNode)?.url != nil }
             return !selectedURLs.isEmpty
@@ -2701,6 +2812,7 @@ private final class ExplorerController: NSViewController, NSTableViewDataSource,
         updateQuickLookSelection()
         let count = table.selectedRowIndexes.count
         shareButton.isEnabled = count > 0 && !operationInProgress
+        openWithButton.isEnabled = count > 0 && !operationInProgress
         status.stringValue = "\(visibleEntries.count) items\(count > 0 ? "  ·  \(count) selected" : "")\(showHidden ? "  ·  Hidden files shown" : "")"
         guard count == 1, visibleEntries.indices.contains(table.selectedRow) else {
             inspectorName.stringValue = count > 1 ? "\(count) items selected" : "Select a file"
@@ -3037,7 +3149,7 @@ final class BrowserWindow: NSWindow {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
     private var windows: [BrowserWindow] = []
     private var restoringSession = false
     private var terminating = false
@@ -3116,6 +3228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         newTabItem.target = self
         add(fileMenu, "New Folder…", #selector(ExplorerController.newFolder), "n", modifiers: [.command, .shift])
         add(fileMenu, "Open", #selector(ExplorerController.openSelected), "o")
+        let fileOpenWithItem = NSMenuItem(title: "Open With", action: nil, keyEquivalent: "")
+        let fileOpenWithMenu = NSMenu(title: "Open With")
+        fileOpenWithMenu.delegate = self
+        fileOpenWithItem.submenu = fileOpenWithMenu
+        fileMenu.addItem(fileOpenWithItem)
         add(fileMenu, "Quick Look", #selector(ExplorerController.toggleQuickLook), "y")
         add(fileMenu, "Share…", #selector(ExplorerController.shareSelected(_:)), "")
         add(fileMenu, "Open WhatsApp", #selector(ExplorerController.openWhatsApp(_:)), "")
@@ -3302,6 +3419,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let paths = ordered.compactMap { ($0.contentViewController as? ExplorerController)?.sessionURL.path }
         UserDefaults.standard.set(paths, forKey: "session.tabPaths")
         UserDefaults.standard.set(ordered.firstIndex(where: { $0 === activeWindow }) ?? 0, forKey: "session.selectedTab")
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu.title == "Open With" else { return }
+        if let controller = activeWindow?.contentViewController as? ExplorerController {
+            controller.populateOpenWithMenu(menu, popup: false)
+        } else {
+            menu.removeAllItems()
+            let empty = menu.addItem(withTitle: "No selection", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+        }
     }
 
     func windowDidBecomeMain(_ notification: Notification) { saveSession() }
